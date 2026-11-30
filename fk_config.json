@@ -15,7 +15,7 @@
     "headless": false,
     "page_wait_seconds": 20,
     "retries": 2,
-    "login_enabled": true,
+    "login_enabled": false,
     "keyword_feedback_enabled": true,
     "max_keyword_chips": 8,
     "negative_ratings": [
