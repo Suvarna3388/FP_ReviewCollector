@@ -396,24 +396,42 @@ const leaves=[...root.querySelectorAll('*')].filter(e=>e.children.length===0&&no
 let texts=leaves.map(e=>norm(e.textContent)).filter(t=>!/^complete review$/i.test(t));
 const pq=sq(arguments[0]||'').slice(0,25);
 if(pq && !sq(texts.join(' ')).includes(pq)) return {found:true,match:false};
-// stars: a group of exactly 5 icons; the filled ones are green
-const green=c=>{const m=/rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c||''); if(!m) return false; const r=+m[1],g=+m[2],b=+m[3]; return g>r+20&&g>b+20;};
-const colorOf=el=>{const p=el.querySelector&&el.querySelector('path,polygon,circle'); const s=getComputedStyle(p||el);
-  return (s.fill&&s.fill!=='none')?s.fill:(s.color||s.backgroundColor);};
-const groups=new Map();
-[...root.querySelectorAll('svg,img')].filter(shown).forEach(el=>{const p=el.parentElement; if(!groups.has(p)) groups.set(p,[]); groups.get(p).push(el);});
-let stars=null; for(const [p,g] of groups){ if(g.length===5){ stars=g.filter(el=>green(colorOf(el))).length; break; } }
-// split the text leaves: [rating] [headline] [body] [name, city] [Certified Buyer] [date]
+// stars: Flipkart draws them as five <canvas> elements (one per star). A filled star is coloured
+// (green / amber / red depending on the rating), an empty star is grey -> count the coloured canvases.
+// svg / img groups of five are kept as a fallback for other layouts.
+const colouredPx=(c)=>{try{const ctx=c.getContext('2d'); if(!ctx) return null;
+  const d=ctx.getImageData(0,0,c.width,c.height).data; let n=0,r=0,g=0,b=0;
+  for(let i=0;i<d.length;i+=4){ if(d[i+3]>128){n++;r+=d[i];g+=d[i+1];b+=d[i+2];} }
+  if(!n) return false; r/=n;g/=n;b/=n; return (Math.max(r,g,b)-Math.min(r,g,b))>40;}catch(_){return null;}};
+let stars=null, starsHow='';
+const cvs=[...root.querySelectorAll('canvas')].filter(shown).slice(0,5);
+if(cvs.length===5){
+  const flags=cvs.map(colouredPx);
+  if(flags.every(f=>f!==null)){ const n=flags.filter(Boolean).length; if(n>=1){stars=n; starsHow='canvas';} }
+}
+if(stars===null){
+  const green=c=>{const m=/rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c||''); if(!m) return false; const r=+m[1],g=+m[2],b=+m[3]; return Math.max(r,g,b)-Math.min(r,g,b)>40;};
+  const colorOf=el=>{const p=el.querySelector&&el.querySelector('path,polygon,circle'); const s=getComputedStyle(p||el);
+    return (s.fill&&s.fill!=='none')?s.fill:(s.color||s.backgroundColor);};
+  const groups=new Map();
+  [...root.querySelectorAll('svg,img')].filter(shown).forEach(el=>{const p=el.parentElement; if(!groups.has(p)) groups.set(p,[]); groups.get(p).push(el);});
+  for(const [p,g] of groups){ if(g.length===5){ const n=g.filter(el=>green(colorOf(el))).length; if(n>=1){stars=n; starsHow='svg/img';} break; } }
+}
+// split the text leaves: [rating] [headline] [body] [name] [, city] [vote counts] [Certified Buyer] [date]
 const isDate=t=>/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4})/i.test(t);
 const isVer=t=>/^[\W_]*(certified buyer|verified purchase)/i.test(t);
+const isNum=t=>/^\d{1,6}(\.0)?$/.test(t);
 let cut=texts.findIndex(t=>isVer(t)||isDate(t)); if(cut<0) cut=texts.length;
 let pre=texts.slice(0,cut);
-if(pre.length){ if(/^,/.test(pre[pre.length-1])) pre=pre.slice(0,-2); else pre=pre.slice(0,-1); }   // drop name / city
-const num=pre.find(t=>/^[1-5](\.0)?$/.test(t));
+const num=(pre.length&&/^[1-5](\.0)?$/.test(pre[0]))?pre[0]:null;
+let head, name='', city='';
+const ci=pre.findIndex((t,i)=>i>0&&/^,/.test(t));          // the ", City" leaf
+if(ci>=1){ head=pre.slice(0,ci-1); name=pre[ci-1]; city=pre[ci].replace(/^,\s*/,''); }
+else { const x=pre.filter(t=>!isNum(t)); head=x.slice(0,-1); name=x.length?x[x.length-1]:''; }   // "Name, City" in one leaf
 if(stars===null && num) stars=parseInt(num);
-pre=pre.filter(t=>!/^[1-5](\.0)?$/.test(t)&&!/^[\u2022\u00b7|]+$/.test(t));
-const title=pre.length>=2?pre[0]:'', body=pre.length>=2?pre.slice(1).join(' '):(pre[0]||'');
-const out={found:true,match:true,stars:stars,title:title,body:body};
+head=head.filter(t=>!isNum(t)&&!/^[•·|]+$/.test(t));  // drops the rating digit and any vote counts
+const title=head.length>=2?head[0]:'', body=head.length>=2?head.slice(1).join(' '):(head[0]||'');
+const out={found:true,match:true,stars:stars,starsHow:starsHow,title:title,body:body,name:name,city:city};
 if(stars===null) out.html=(root.outerHTML||'').replace(/\s+/g,' ').slice(0,1800);
 return out;"""
 
