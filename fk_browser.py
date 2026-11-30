@@ -374,7 +374,8 @@ for(const m of marks){
   if(!card||seen.has(card)||card.hasAttribute('data-fk-panel-done')) continue;
   seen.add(card);
   const cl=[...card.querySelectorAll('span,div,p')].filter(e=>e.children.length===0);
-  if(!all && cl.some(e=>RATE.test(norm(e.textContent)))) continue;
+  const firstTxt=cl.find(e=>norm(e.textContent));
+  if(!all && firstTxt && RATE.test(norm(firstTxt.textContent))) continue;   // rating = FIRST text leaf; a vote count like '3' further on must not hide the card
   const ex=cl.find(e=>{const t=norm(e.textContent); return t&&!SKIP.test(t)&&!RATE.test(t);});
   if(!ex) continue;
   const id=String(nextId++);
@@ -530,6 +531,7 @@ class LivePage:
         self._viewer_snap = False
         self._last_trace = []
         self._panel_cache = {}         # v8: (card text) -> panel data already read
+        self._panel_fails = {}         # (card text) -> how many times reading its panel failed
         self._full_cache, self._next_card_id, self._deep_failures = {}, 1, 0
 
     # -- basic state -------------------------------------------------------
@@ -644,9 +646,16 @@ class LivePage:
                                 PANEL_STATS["no_stars"] += 1
                         done += 1
                     else:
+                        fails = self._panel_fails.get(key, 0) + 1
+                        self._panel_fails[key] = fails
+                        if fails < 2:
+                            log.info("review card %s: panel not read, will retry (excerpt %r)", rid, prefix)
+                            self._press_escape()
+                            time.sleep(0.5)
+                            continue                            # left untagged-as-done: picked up again in the next batch
                         with _EXPAND_LOCK:
                             PANEL_STATS["failed"] += 1
-                        log.info("review card %s: Complete Review panel could not be read (excerpt %r)", rid, prefix)
+                        log.info("review card %s: Complete Review panel could not be read after 2 tries (excerpt %r)", rid, prefix)
                         self._snapshot_once("panel_not_read")
                     self._js(_PANEL_DONE_JS, rid)               # never pick the same card twice
                 except WebDriverException as exc:
