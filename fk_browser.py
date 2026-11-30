@@ -355,10 +355,12 @@ _MARK_DONE_JS = "const b=document.querySelector('[data-fk-body=\"'+arguments[0]+
 # Set panel_all_cards=true in fk_config.json to click cards that already show stars too (not needed).
 # --------------------------------------------------------------------------- #
 _PANEL_TAG_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim();
+const decodeEnt=t=>{const d=document.createElement('textarea');d.innerHTML=t||'';return d.value;};
+const norm=t=>decodeEnt(t).replace(/\s+/g,' ').trim();
 const all=!!arguments[0], limit=arguments[1]||60; let nextId=arguments[2]||5000;
 const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
 const VER=/^[\W_]*(certified buyer|verified purchase)/i, RATE=/^[1-5](\.0)?$/;
+const DATE_RE=/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4})/i;
 const SKIP=/^([\u2022\u00b7|]+|(read\s+)?more|helpful.*|,.*|[\W_]*(certified buyer|verified purchase).*|[\W_]*(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday).*)$/i;
 const verCount=n=>((n.innerText||'').match(/verified purchase|certified buyer/gi)||[]).length;
 const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));
@@ -374,35 +376,35 @@ for(const m of marks){
   if(!card||seen.has(card)||card.hasAttribute('data-fk-panel-done')) continue;
   seen.add(card);
   const cl=[...card.querySelectorAll('span,div,p')].filter(e=>e.children.length===0);
-  const firstTxt=cl.find(e=>norm(e.textContent));
-  if(!all && firstTxt && RATE.test(norm(firstTxt.textContent))) continue;   // rating = FIRST text leaf; a vote count like '3' further on must not hide the card
+  const firstTxt=cl.map(e=>norm(e.textContent)).find(Boolean)||'';
+  if(!all && RATE.test(firstTxt)) continue;
   const ex=cl.find(e=>{const t=norm(e.textContent); return t&&!SKIP.test(t)&&!RATE.test(t);});
   if(!ex) continue;
+  const cut=cl.findIndex(e=>{const t=norm(e.textContent); return VER.test(t)||DATE_RE.test(t);});
+  const pre=(cut>0?cl.slice(0,cut):cl).filter(e=>e!==ex);
+  let reviewer='';
+  for(let i=pre.length-1;i>=0;i--){
+    const t=norm(pre[i].textContent);
+    if(!t||SKIP.test(t)||RATE.test(t)||/^\d+$/.test(t)||/^,/.test(t)) continue;
+    if(pre[i].parentElement===ex.parentElement && pre.length>1) continue;
+    reviewer=t.replace(/,.*$/,'').trim();
+    break;
+  }
   const id=String(nextId++);
   card.setAttribute('data-fk-card',id); card.setAttribute('data-fk-panel',id); ex.setAttribute('data-fk-ex',id);
-  const rawEx=norm(ex.textContent).replace(/&amp;/g,'&').replace(/&quot;/g,'"');
-  let pf=rawEx.replace(/^(\.\.\.|\u2026)\s*/,'').split(/\.\.\.|\u2026/)[0].trim();   // text between the '...' marks
+  const rawEx=norm(ex.textContent);
+  let pf=rawEx.replace(/^(\.\.\.|\u2026)\s*/,'').split(/\.\.\.|\u2026/)[0].trim();
   if(pf.length<6) pf=rawEx.replace(/(\.\.\.|\u2026)\s*$/,'').trim();
-  // card leaves: [excerpt][excerpt, 2nd highlighted span][name][, city][Certified Buyer][date]
-  const exi=cl.indexOf(ex), tx=cl.map(e=>norm(e.textContent));
-  let vi=tx.findIndex(t=>VER.test(t)); if(vi<0) vi=tx.length;
-  let ni=-1;
-  for(let k=exi+1;k<vi;k++){ if(/^,/.test(tx[k])){ ni=k-1; break; } }                    // the ', City' leaf follows the name leaf
-  if(ni<=exi){ ni=-1; for(let k=vi-1;k>exi;k--){ if(tx[k]&&!SKIP.test(tx[k])&&!RATE.test(tx[k])&&!/^\d+$/.test(tx[k])){ni=k;break;} } }
-  let nm='';
-  if(ni>exi){
-    nm=tx[ni].split(',')[0].trim();
-    for(let k=exi+1;k<ni;k++){ if(tx[k]) cl[k].setAttribute('data-fk-cont',id); }       // rest of the excerpt: replaced by the full text
-  }
-  out.push({id:id, prefix:pf.slice(0,30), name:nm, key:norm(card.innerText).slice(0,160)});
+  out.push({id:id, prefix:pf.slice(0,30), reviewer:reviewer, key:norm(card.innerText).slice(0,160)});
 }
 return out;"""
 
 # Read the open 'Complete Review' panel: star count, headline, body.
-# Returns match:false while the panel still shows a different review (stale panel).
+# Returns match:false while the panel still shows a different review (stale panel or wrong reviewer).
 _PANEL_FULL_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim();
-const sq=t=>norm(t).toLowerCase().replace(/&#?\w+;/g,'').replace(/[^\p{L}\p{N}]/gu,'');   // entities like &rsquo; / &amp; dropped on both sides
+const decodeEnt=t=>{const d=document.createElement('textarea');d.innerHTML=t||'';return d.value;};
+const norm=t=>decodeEnt(t).replace(/\s+/g,' ').trim();
+const sq=t=>norm(t).toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
 const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
 const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));
 if(!hdr) return {found:false};
@@ -410,10 +412,9 @@ let root=hdr; for(let i=0;i<6&&root.parentElement;i++){root=root.parentElement; 
 const leaves=[...root.querySelectorAll('*')].filter(e=>e.children.length===0&&norm(e.textContent)&&!/^(script|style)$/i.test(e.tagName));
 let texts=leaves.map(e=>norm(e.textContent)).filter(t=>!/^complete review$/i.test(t));
 const pq=sq(arguments[0]||'').slice(0,18);
-if(pq && !sq(texts.join(' ')).includes(pq)) return {found:true,match:false};
-const nq=sq(arguments[1]||'');
-if(pq.length<6 && nq.length<4) return {found:true,match:false};   // nothing to tell this card from a stale panel: do not guess                        // the panel must also show THIS card's reviewer name (stale-panel guard)
-if(nq.length>=4 && !sq(texts.join(' ')).includes(nq)) return {found:true,match:false};
+const expRev=sq(arguments[1]||'');
+if(pq.length<4 && expRev.length<3) return {found:true,match:false};
+if(pq.length>=4 && !sq(texts.join(' ')).includes(pq)) return {found:true,match:false};
 // stars: Flipkart draws them as five <canvas> elements (one per star). A filled star is coloured
 // (green / amber / red depending on the rating), an empty star is grey -> count the coloured canvases.
 // svg / img groups of five are kept as a fallback for other layouts.
@@ -446,6 +447,14 @@ let head, name='', city='';
 const ci=pre.findIndex((t,i)=>i>0&&/^,/.test(t));          // the ", City" leaf
 if(ci>=1){ head=pre.slice(0,ci-1); name=pre[ci-1]; city=pre[ci].replace(/^,\s*/,''); }
 else { const x=pre.filter(t=>!isNum(t)); head=x.slice(0,-1); name=x.length?x[x.length-1]:''; }   // "Name, City" in one leaf
+if(expRev.length>=3){
+  const gotRev=sq(name);
+  const shortR=expRev.length<=gotRev.length?expRev:gotRev;
+  const longR=expRev.length<=gotRev.length?gotRev:expRev;
+  if(!gotRev || (shortR.length>=4 ? !longR.startsWith(shortR) : gotRev!==expRev)){
+    return {found:true,match:false};
+  }
+}
 if(stars===null && num) stars=parseInt(num);
 head=head.filter(t=>!isNum(t)&&!/^[•·|]+$/.test(t));  // drops the rating digit and any vote counts
 const title=head.length>=2?head[0]:'', body=head.length>=2?head.slice(1).join(' '):(head[0]||'');
@@ -454,6 +463,7 @@ if(stars===null) out.html=(root.outerHTML||'').replace(/\s+/g,' ').slice(0,1800)
 return out;"""
 
 # Write the panel's rating / headline / body back into the card, in the leaf order the parser expects.
+# Removes any secondary highlighted excerpt leaves so the tail is never duplicated.
 _PANEL_APPLY_JS = r"""
 const id=arguments[0], rating=arguments[1], title=arguments[2], body=arguments[3];
 const card=document.querySelector('[data-fk-card="'+id+'"]');
@@ -463,8 +473,12 @@ const p=ex.parentNode;
 if(rating) p.insertBefore(mk(String(rating),true),ex);
 if(title)  p.insertBefore(mk(title,false),ex);
 if(body)   p.insertBefore(mk(body,false),ex);
+[...p.querySelectorAll('span,div,p')].forEach(x=>{
+  if(x.children.length===0 && !x.hasAttribute('data-fk-injected') && x!==ex){
+    x.remove();
+  }
+});
 ex.remove();
-card.querySelectorAll('[data-fk-cont="'+id+'"]').forEach(x=>x.remove());
 [...card.querySelectorAll('span,div,a')].forEach(x=>{if(x.children.length===0&&/^(read\s+)?more$/i.test((x.textContent||'').trim()))x.remove();});
 card.setAttribute('data-fk-panel-done','1'); return true;"""
 
@@ -546,7 +560,6 @@ class LivePage:
         self._viewer_snap = False
         self._last_trace = []
         self._panel_cache = {}         # v8: (card text) -> panel data already read
-        self._panel_fails = {}         # (card text) -> how many times reading its panel failed
         self._full_cache, self._next_card_id, self._deep_failures = {}, 1, 0
 
     # -- basic state -------------------------------------------------------
@@ -640,13 +653,13 @@ class LivePage:
                 break
             self._next_card_id += len(cards) + 1
             for c in cards:
-                rid, prefix, key, rname = c["id"], c["prefix"], c["key"], c.get("name", "")
+                rid, prefix, reviewer, key = c["id"], c["prefix"], c.get("reviewer", ""), c["key"]
                 data = self._panel_cache.get(key)
                 if data is None:
                     if time.time() > budget_end:
                         break                                   # untouched cards are picked up next round
                     try:
-                        data = self._panel_open_and_read(rid, prefix, rname)
+                        data = self._panel_open_and_read(rid, prefix, reviewer)
                     except WebDriverException as exc:
                         log.debug("panel card %s interrupted: %s", rid, str(exc)[:100])
                         data = None
@@ -661,31 +674,27 @@ class LivePage:
                                 PANEL_STATS["no_stars"] += 1
                         done += 1
                     else:
-                        fails = self._panel_fails.get(key, 0) + 1
-                        self._panel_fails[key] = fails
-                        if fails < 2:
-                            log.info("review card %s: panel not read, will retry (excerpt %r)", rid, prefix)
-                            self._press_escape()
-                            time.sleep(0.5)
-                            continue                            # left untagged-as-done: picked up again in the next batch
                         with _EXPAND_LOCK:
                             PANEL_STATS["failed"] += 1
-                        log.info("review card %s: Complete Review panel could not be read after 2 tries (excerpt %r)", rid, prefix)
+                        log.info("review card %s: Complete Review panel could not be read after 2 tries (excerpt %r)",
+                                 rid, prefix)
                         self._snapshot_once("panel_not_read")
                     self._js(_PANEL_DONE_JS, rid)               # never pick the same card twice
                 except WebDriverException as exc:
                     log.debug("panel card %s write-back failed: %s", rid, str(exc)[:100])
         return done
 
-    def _panel_open_and_read(self, rid, prefix, name=""):
+    def _panel_open_and_read(self, rid, prefix, reviewer=""):
         wait = max(float(self.settings.get("expand_wait_seconds", 3)), 4.0)
         url_before = self.url
-        for _attempt in range(2):
+        for attempt in range(2):
             if not self._click_css('[data-fk-ex="%s"]' % rid):
+                if attempt == 0:
+                    log.debug("review card %s: click failed, will retry", rid)
                 continue
             end, data = time.time() + wait, None
             while time.time() < end:
-                r = self._js(_PANEL_FULL_JS, prefix, name) or {}
+                r = self._js(_PANEL_FULL_JS, prefix, reviewer) or {}
                 if r.get("found") and r.get("match"):
                     data = r
                     break
@@ -694,7 +703,7 @@ class LivePage:
                 end2 = time.time() + 2.0
                 while time.time() < end2:
                     time.sleep(0.3)
-                    r2 = self._js(_PANEL_FULL_JS, prefix, name) or {}
+                    r2 = self._js(_PANEL_FULL_JS, prefix, reviewer) or {}
                     if r2.get("found") and r2.get("match") and r2.get("stars") is not None:
                         data = r2
                         break
@@ -705,6 +714,8 @@ class LivePage:
                     log.info("panel star rating not found. Panel HTML (send this to fix the star reader): %s",
                              data.get("html"))
                 return data
+            if attempt == 0:
+                log.debug("review card %s: panel did not match (excerpt %r), will retry", rid, prefix)
         return None
 
     # -- deep expansion of cut-off reviews ---------------------------------
