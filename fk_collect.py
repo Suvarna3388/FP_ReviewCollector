@@ -381,44 +381,36 @@ def _section_label(origins):
     for topic, sort in sorted(origins, key=lambda o: (o[0] != "Overall", o[0], ALL_SORTS.index(o[1]))):
         by_topic.setdefault(topic, []).append(SORT_LABELS.get(sort, sort))
     return " | ".join(f"{t}: {', '.join(v)}" for t, v in by_topic.items())
-  
-# ---- PASTE THIS FUNCTION into fk_collect.py, directly above `def _merge_sections` ----------------------
+
+
+def _has_real_variant(r):
+    v = str(r.get("Variant") or "").strip()
+    return bool(v) and v.upper() != "N/A"
+
+
 def _dedupe_rated(rated, sec, stats):
-    """Merge rated records that are the same review shown in several lists.
-
-    Topic cards that were opened through their 'Complete Review' panel carry stars, so they arrive here as
-    'rated' records and used to bypass every duplicate check (their Variant is 'N/A' and their text is cut or
-    extended differently, so the exact-match key never matched). Same reviewer + same city + same star rating
-    + one text contained in the other = same review. The record with a real Variant (the Overall card) wins."""
-    def same(a, b):
-        if a.get("Ratings") != b.get("Ratings"):
-            return False
-        if not (_names_match(a, b) and _cities_match(a, b)):
-            return False
-        short, long_ = sorted((_text_of(a), _text_of(b)), key=len)
-        return len(short) >= 10 and short in long_
-
-    def has_variant(r):
-        return str(r.get("Variant") or "N/A") not in ("N/A", "")
-
-    kept = []
+    """Merge duplicate rated records caused by topic cards enriched with stars/full text
+    having Variant='N/A' or minor text differences compared to the Overall review card."""
+    unique = []
     for r in rated:
-        host = next((h for h in kept if same(r, h)), None)
+        host = next(
+            (x for x in unique if x.get("Ratings") == r.get("Ratings") and _same_review(r, x)),
+            None,
+        )
         if host is None:
-            kept.append(r)
+            unique.append(r)
             continue
-        win, lose = (r, host) if (has_variant(r) and not has_variant(host)) else (host, r)
-        sec[id(win)] = sec.get(id(win), set()) | sec.get(id(lose), set())
-        _adopt_full_text(win, lose)                       # a cut-off winner is completed from the other copy
-        for k in ("Variant", "Location", "Verified Purchase"):
-            if str(win.get(k) or "N/A") in ("N/A", "") and str(lose.get(k) or "N/A") not in ("N/A", ""):
-                win[k] = lose[k]
-        kept[kept.index(host)] = win
-        stats["rated_duplicates_merged"] = stats.get("rated_duplicates_merged", 0) + 1
-    return kept
+        sec[id(host)] |= sec[id(r)]
+        stats["rated_duplicates_merged"] += 1
+        # Prefer real Variant over N/A, and keep the richer/longer non-truncated text
+        if not _has_real_variant(host) and _has_real_variant(r):
+            host["Variant"] = r["Variant"]
+        if len(_text_of(r)) > len(_text_of(host)) and not _is_cut(r.get("Review Description"), r.get("Truncated")):
+            for k in ("Short Review", "Review Description", "Truncated"):
+                host[k] = r[k]
+    return unique
 
-# ---- THEN, inside _merge_sections, add ONE line right after the `sec = {...}` line: --------------------
-#          rated = _dedupe_rated(rated, sec, stats)
+
 def _merge_sections(by_key, origins):
     """Collapse everything collected into one list of unique reviews.
 
@@ -430,7 +422,7 @@ def _merge_sections(by_key, origins):
       its wording and a 'Rating Source' flag (nothing is dropped).
     Returns (reviews, stats)."""
     stats = {"topic_cards": 0, "matched_to_rated": 0, "merged_topic_cards": 0,
-             "unrated_kept": 0, "unrated_skipped": 0, "full_text_from_topic": 0}
+             "rated_duplicates_merged": 0, "unrated_kept": 0, "unrated_skipped": 0, "full_text_from_topic": 0}
     rated = [r for r in by_key.values() if _is_rated(r)]
     unrated = [r for r in by_key.values() if not _is_rated(r)]
     stats["topic_cards"] = len(unrated)
