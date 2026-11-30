@@ -931,7 +931,7 @@ class LiveLoginPage:
 def login_to_flipkart(driver, settings, creds=None, clock=None):
     """Public entry point used by the scraper. Always returns a LoginResult; never raises."""
     creds = creds or load_credentials()
-    if not settings.get("login_enabled", True):
+    if not settings.get("login_enabled", False):
         return LoginResult(status=DISABLED, reason="login_enabled is false in fk_config.json")
     if not creds.login_id:
         return LoginResult(status=NOT_CONFIGURED,
