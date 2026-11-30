@@ -445,7 +445,7 @@ def _write_review_sheet(wb, sheet_name, subtitle, product, run_date, reviews, st
         ws.column_dimensions[get_column_letter(c)].width = 24
     ws.column_dimensions["D"].width = 60
     ws.column_dimensions[get_column_letter(REPORT_HEADERS.index("Possible Date Range") + 1)].width = 26
-    ws.freeze_panes = f"A{first}"
+    ws.unfreeze_panes = f"A{first}"
     return added, removed
 
 
