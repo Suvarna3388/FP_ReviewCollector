@@ -1,4 +1,4 @@
-# v8
+# v7
 """Selenium layer. Every step is defensive: it retries, falls back, and never hangs the run."""
 import logging
 import re
@@ -111,9 +111,7 @@ def _visible(driver, xpath):
 # Live page adapter. fk_collect.py talks to this interface only, so the whole
 # pipeline can be tested offline with a fake page.
 # --------------------------------------------------------------------------- #
-# v8 FIX: also counts 'just now' and 'N seconds/minutes/hours ago' (reviews written today).
-_DATE_COUNT_JS = ("return (document.body.innerText.match("
-                  "/(?:just now|(?:\\d+|an?)\\s+(?:second|minute|hour|day|week|month|year)s?\\s+ago)/gi)||[]).length")
+_DATE_COUNT_JS = ("return (document.body.innerText.match(/\\d+\\s+(?:day|week|month|year)s?\\s+ago/gi)||[]).length")
 
 # Click ONLY the 'more' control that follows a text span ending in an ellipsis
 # (never the capital-M "More" menu in the site header).
@@ -126,364 +124,6 @@ document.querySelectorAll('span,div').forEach(e=>{
   if(p && /(\\.\\.\\.|\\u2026)\\s*$/.test(p.textContent||'')){ try{e.click(); n++;}catch(_){} }
 });
 return n;"""
-
-# --------------------------------------------------------------------------- #
-# Deep expansion of truncated reviews.
-# Flipkart cuts long reviews ("... more").  The inline 'more' link often does nothing, so a cut-off review is
-# opened another way: (1) click 'more', (2) click one of the review's photos -> the photo viewer shows the text
-# with a 'Read more' link, (3) click the excerpt of a topic-list card -> a 'Complete Review' side panel opens,
-# (4) click the review text itself.  The full text is then written back into the live page, so the normal
-# parser reads the complete review.  If nothing works the visible (partial) text is kept.
-#
-# v8: a review WITH stars (Overall lists) is never opened by clicking its text (step 3/4): there it only
-# 'more' and the photo viewer work. If both fail, fk_collect completes the text from the same review in a
-# topic list (cards without stars), where clicking the card opens the 'Complete Review' panel.
-# --------------------------------------------------------------------------- #
-EXPAND_STATS = {"expanded": 0, "inline": 0, "photo_viewer": 0, "complete_review_panel": 0, "text_click": 0,
-                "not_expanded": 0}
-_EXPAND_LOCK = threading.Lock()
-
-# v8: cards opened through the 'Complete Review' panel (topic lists: every card is clicked).
-PANEL_STATS = {"read": 0, "failed": 0, "no_stars": 0}
-_PANEL_LOGGED = {"debug": False}
-
-# Find review cards whose text is cut off and tag them (data-fk-card / data-fk-body / data-fk-id).
-# Returns [{id, prefix, vis, kind('more'|'ellipsis'), title, rated}]
-_TRUNC_SCAN_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim();
-const ELL=/(\.\.\.|\u2026)\s*$/, MORE=/^(read\s+)?more$/i, VER=/(verified purchase|certified buyer)/i;
-const RATE=/^[1-5](\.0)?$/;
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-const limit=arguments[0]||40; let nextId=arguments[1]||1; const out=[];
-const leaves=[...document.querySelectorAll('span,div,p,a')].filter(e=>e.children.length===0&&shown(e));
-const seen=new Set();
-const verCount=n=>((n.innerText||'').match(/verified purchase|certified buyer/gi)||[]).length;
-const findCard=leaf=>{let n=leaf;for(let i=0;i<12&&n.parentElement;i++){n=n.parentElement;const c=verCount(n);
-  if(c===1)return n; if(c>1)return null;}return null;};
-for(const e of leaves){
-  if(out.length>=limit) break;
-  const t=norm(e.textContent); let body=null, kind=null;
-  if(t==='more'||/^read more$/i.test(t)){
-    const p=e.previousElementSibling;
-    if(p && ELL.test(norm(p.textContent))){body=p;kind='more';}
-    else if(p && norm(p.textContent).length>20){body=p;kind='more';}
-    else if(!p && e.parentElement && ELL.test(norm(e.parentElement.textContent).replace(/\s*(read\s+)?more\s*$/i,''))){body=e.parentElement;kind='more';}
-  } else if(t.length>12 && ELL.test(t)){
-    body=e;kind='ellipsis';
-  }
-  if(!body||seen.has(body)||body.hasAttribute('data-fk-done')) continue;
-  const card=findCard(body); if(!card) continue;
-  const cardText=norm(card.innerText||'');
-  if(kind==='ellipsis'){
-    if([...card.querySelectorAll('span,div')].some(x=>x.children.length===0&&MORE.test(norm(x.textContent)))) continue;
-    if([...card.querySelectorAll('span,div')].some(x=>x.children.length===0&&RATE.test(norm(x.textContent)))) continue;
-  }
-  seen.add(body);
-  const bt=norm(body.textContent).replace(/\s*(read\s+)?more\s*$/i,'').replace(/(\.\.\.|\u2026)\s*$/,'').trim();
-  const id=String(nextId++);
-  card.setAttribute('data-fk-card',id); body.setAttribute('data-fk-body',id);
-  const prev=body.previousElementSibling; const title=prev?norm(prev.textContent):'';
-  const rated=[...card.querySelectorAll('span,div')].some(x=>x.children.length===0&&RATE.test(norm(x.textContent)));
-  out.push({id:id,prefix:bt.slice(0,40),vis:bt.length,kind:kind,title:title.length<=120?title:'',rated:rated});
-}
-return out;"""
-
-_INLINE_CLICK_JS = r"""
-const card=document.querySelector('[data-fk-card="'+arguments[0]+'"]'); if(!card) return false;
-const more=[...card.querySelectorAll('span,div,a')].find(x=>x.children.length===0&&/^(read\s+)?more$/i.test((x.textContent||'').trim()));
-if(!more) return false; more.setAttribute('data-fk-more',arguments[0]); more.scrollIntoView({block:'center'}); more.click(); return true;"""
-
-_BODY_STATE_JS = r"""
-const b=document.querySelector('[data-fk-body="'+arguments[0]+'"]'); if(!b) return null;
-const card=document.querySelector('[data-fk-card="'+arguments[0]+'"]');
-const more=card&&[...card.querySelectorAll('span,div,a')].some(x=>x.children.length===0&&/^(read\s+)?more$/i.test((x.textContent||'').trim()));
-return {text:(b.innerText||b.textContent||'').replace(/\s+/g,' ').trim(), more:!!more};"""
-
-_TAG_MEDIA_JS = r"""
-const id=arguments[0], card=document.querySelector('[data-fk-card="'+id+'"]'); if(!card) return 0;
-const STATIC=/(linchpin|static-assets|sprite|\.svg(\?|$))/i, PHOTO=/(rukminim|\/image\/|\/reviews?\/|\/media\/)/i;
-const found=[];
-card.querySelectorAll('img,video,[style*="background-image"]').forEach(el=>{
-  const src=(el.currentSrc||el.src||el.getAttribute('poster')||el.getAttribute('style')||'');
-  const r=el.getBoundingClientRect();
-  const w=r.width||parseInt(el.getAttribute('width')||'0')||0, h=r.height||parseInt(el.getAttribute('height')||'0')||0;
-  const photo=PHOTO.test(src)&&!STATIC.test(src), big=w>=48&&h>=48&&!STATIC.test(src);
-  if(photo||big) found.push({el:el,score:(photo?1e6:0)+w*h});
-});
-found.sort((a,b)=>b.score-a.score);
-found.slice(0,3).forEach((f,i)=>f.el.setAttribute('data-fk-media',id+'-'+i));
-return Math.min(found.length,3);"""
-
-_CLICK_BODY_JS = r"""
-const b=document.querySelector('[data-fk-body="'+arguments[0]+'"]'); if(!b) return false;
-b.scrollIntoView({block:'center'}); b.click(); return true;"""
-
-# Photo viewer / overlay: text outside the card that begins with the review excerpt.  Optionally click its
-# 'Read more', then return the longest block of text that still belongs to the review body.
-_OVERLAY_READ_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim();
-const id=arguments[0], prefix=arguments[1], title=arguments[2]||'', clickMore=!!arguments[3];
-const sq=t=>norm(t).replace(/\s+/g,''), pq=sq(prefix);
-const card=document.querySelector('[data-fk-card="'+id+'"]');
-const fx=e=>{for(let n=e;n&&n.nodeType===1;n=n.parentElement){let s=null;try{s=getComputedStyle(n);}catch(_){} if((s&&s.position==='fixed')||n.getAttribute('role')==='dialog'||n.getAttribute('aria-modal')==='true')return n;}return null;};
-const inOv=e=>{const f=fx(e);return !!f&&!(card&&f.contains(card));};
-const outside=e=>!(card&&card.contains(e))||inOv(e);
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-const all=[...document.querySelectorAll('span,div,p,a,button')].filter(e=>outside(e)&&shown(e));
-const holders=all.filter(e=>sq(e.textContent).includes(pq)&&e.children.length<=40);
-let clicked=false;
-if(clickMore){
-  const tgt=all.find(e=>e.children.length===0&&/^read\s+more$/i.test(norm(e.textContent)))
-    ||all.find(e=>e.children.length<=1&&/read\s+more$/i.test(norm(e.textContent))&&sq(e.textContent).includes(pq))
-    ||all.find(e=>e.children.length===0&&norm(e.textContent)==='more'&&holders.some(h=>h.contains(e)||(h.parentElement&&h.parentElement.contains(e))));
-  if(tgt){tgt.setAttribute('data-fk-readmore','1');tgt.click();clicked=true;}
-}
-const leaf=holders.sort((a,b)=>norm(a.textContent).length-norm(b.textContent).length)[0];
-if(!leaf) return {found:false,clicked:clicked};
-let node=leaf, best=leaf;
-for(let i=0;i<3&&node.parentElement;i++){
-  const par=node.parentElement, pt=norm(par.innerText||par.textContent);
-  if(/(helpful|report abuse|certified buyer|verified purchase)/i.test(pt)) break;
-  if(!sq(pt).startsWith(pq)) break;          // the parent also holds a title/badge before the body: stop
-  if(title && pt.includes(title) && !norm(node.innerText||node.textContent).includes(title)) break;
-  best=par; node=par;
-}
-let txt=norm(best.innerText||best.textContent);
-txt=txt.replace(/\s*(\.\.\.|\u2026)*\s*(read\s+)?more\s*$/i,'').replace(/\s*(read\s+)?less\s*$/i,'').trim();
-return {found:true,clicked:clicked,text:txt};"""
-
-# Find the words "Read more" in the open viewer by the position of the TEXT itself (works when the words are a bare
-# text node inside the review line, or a span, or inside the review card). Tags the element under that spot.
-_FIND_READMORE_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim();
-const id=arguments[0], prefix=arguments[1]||'';
-const pq=norm(prefix).replace(/\s+/g,'');
-const card=document.querySelector('[data-fk-card="'+id+'"]');
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-const fx=e=>{for(let n=e;n&&n.nodeType===1;n=n.parentElement){let s=null;try{s=getComputedStyle(n);}catch(_){} if((s&&s.position==='fixed')||n.getAttribute('role')==='dialog'||n.getAttribute('aria-modal')==='true')return n;}return null;};
-const inOv=e=>{const f=fx(e);return !!f&&!(card&&f.contains(card));};
-document.querySelectorAll('[data-fk-readmore]').forEach(x=>x.removeAttribute('data-fk-readmore'));
-const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
-let best=null;
-while(w.nextNode()){
-  const n=w.currentNode, v=n.nodeValue||'';
-  const m=/read\s*more\s*$/i.exec(v); if(!m) continue;
-  if(m.index>0 && !/[.\u2026\s]\s*$/.test(v.slice(0,m.index))) continue;
-  const el=n.parentElement; if(!el||/^(script|style|noscript)$/i.test(el.tagName)||!shown(el)) continue;
-  if(card&&card.contains(el)&&!inOv(el)) continue;
-  const r=document.createRange(); r.setStart(n,m.index); r.setEnd(n,m.index+m[0].length);
-  const b=r.getBoundingClientRect(); if(!b.width||!b.height) continue;
-  let score=inOv(el)?2:0, a=el;
-  for(let i=0;i<6&&a;i++,a=a.parentElement){ if(norm(a.textContent).replace(/\s+/g,'').includes(pq)){score+=3;break;} }
-  if(!best||score>best.score) best={score:score,el:el,b:b};
-}
-if(!best) return {found:false};
-const cx=best.b.left+best.b.width/2, cy=best.b.top+best.b.height/2;
-const t=document.elementFromPoint(cx,cy)||best.el;
-const tr=t.getBoundingClientRect();
-t.setAttribute('data-fk-readmore','1');
-return {found:true,dx:Math.round(cx-(tr.left+tr.width/2)),dy:Math.round(cy-(tr.top+tr.height/2)),tag:t.tagName};"""
-# Last resort: send the whole mouse-event sequence to the tagged element at the spot where the words are.
-_DISPATCH_CLICK_JS = r"""
-const e=document.querySelector('[data-fk-readmore="1"]'); if(!e) return false;
-const r=e.getBoundingClientRect(), x=r.left+r.width/2+(arguments[0]||0), y=r.top+r.height/2+(arguments[1]||0);
-const fire=(T,t)=>{const o={bubbles:true,cancelable:true,view:window,clientX:x,clientY:y,button:0};
-  try{e.dispatchEvent(new T(t,o));}catch(_){e.dispatchEvent(new MouseEvent(t,o));}};
-fire(window.PointerEvent||MouseEvent,'pointerdown');fire(MouseEvent,'mousedown');
-fire(window.PointerEvent||MouseEvent,'pointerup');fire(MouseEvent,'mouseup');fire(MouseEvent,'click');
-return true;"""
-# For the log when a viewer cannot be expanded: the HTML around the review text.
-_OVERLAY_DEBUG_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim(), prefix=arguments[0]||'', pq=prefix.replace(/\s+/g,'');
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-const els=[...document.querySelectorAll('span,div,p')].filter(e=>shown(e)&&norm(e.textContent).replace(/\s+/g,'').includes(pq)&&!e.closest('[data-fk-card]'))
-  .sort((a,b)=>norm(a.textContent).length-norm(b.textContent).length);
-if(!els.length) return 'no visible element outside the review list holds the review text';
-const p=els[0].parentElement||els[0];
-return (p.outerHTML||'').replace(/\s+/g,' ').slice(0,700);"""
-# 'Complete Review' side panel (topic lists)
-_PANEL_READ_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim();
-const prefix=arguments[0], pq=norm(prefix).replace(/\s+/g,''), sq=t=>norm(t).replace(/\s+/g,'');
-const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&(e.offsetWidth||e.offsetHeight));
-if(!hdr) return {found:false};
-let root=hdr; for(let i=0;i<6&&root.parentElement;i++){root=root.parentElement;if(/(certified buyer|verified purchase)/i.test(root.innerText||''))break;}
-const leaves=[...root.querySelectorAll('span,div,p')].filter(e=>e.children.length===0);
-let hit=leaves.filter(e=>sq(e.textContent).includes(pq))
-               .sort((a,b)=>norm(b.textContent).length-norm(a.textContent).length)[0];
-if(!hit) hit=[...root.querySelectorAll('span,div,p')].filter(e=>e.children.length<=40&&sq(e.textContent).includes(pq))
-               .sort((a,b)=>norm(a.textContent).length-norm(b.textContent).length)[0];
-if(!hit) return {found:true,text:''};
-return {found:true,text:norm(hit.innerText||hit.textContent)};"""
-
-_OVERLAY_OPEN_JS = r"""
-const norm=t=>(t||'').replace(/\s+/g,' ').trim();
-const id=arguments[0], prefix=arguments[1], pq=norm(prefix).replace(/\s+/g,'');
-const card=document.querySelector('[data-fk-card="'+id+'"]');
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-if([...document.querySelectorAll('span,div,p')].some(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e))) return 'panel';
-const fx=e=>{for(let n=e;n&&n.nodeType===1;n=n.parentElement){let s=null;try{s=getComputedStyle(n);}catch(_){} if((s&&s.position==='fixed')||n.getAttribute('role')==='dialog'||n.getAttribute('aria-modal')==='true')return n;}return null;};
-const inOv=e=>{const f=fx(e);return !!f&&!(card&&f.contains(card));};
-const out=[...document.querySelectorAll('span,div,p')].some(e=>e.children.length<=40&&shown(e)&&norm(e.textContent).replace(/\s+/g,'').includes(pq)
-     &&((!(card&&card.contains(e))&&!e.closest('[data-fk-card]'))||inOv(e)));
-return out?'viewer':'';"""
-
-_CLOSE_OVERLAY_JS = r"""
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-const sels='[aria-label*="close" i],[aria-label*="back" i],[title*="close" i],button[class*="close" i]';
-const c=[...document.querySelectorAll(sels)].filter(shown)[0];
-if(c){c.click();return 'button';}
-const x=[...document.querySelectorAll('span,div,button')].find(e=>e.children.length===0&&shown(e)&&/^(\u00d7|\u2715|\u2716|x)$/i.test((e.textContent||'').trim()));
-if(x){x.click();return 'x';}
-const el=document.elementFromPoint(6, Math.round(window.innerHeight/2));
-if(el){el.click();return 'backdrop';}
-return '';"""
-
-_APPLY_JS = r"""
-const b=document.querySelector('[data-fk-body="'+arguments[0]+'"]'); if(!b) return false;
-b.textContent=arguments[1];
-const card=document.querySelector('[data-fk-card="'+arguments[0]+'"]');
-if(card){[...card.querySelectorAll('span,div,a')].forEach(x=>{if(x.children.length===0&&/^(read\s+)?more$/i.test((x.textContent||'').trim()))x.remove();});}
-b.setAttribute('data-fk-done','1'); return true;"""
-
-_MARK_DONE_JS = "const b=document.querySelector('[data-fk-body=\"'+arguments[0]+'\"]'); if(b) b.setAttribute('data-fk-done','1'); return true;"
-
-# --------------------------------------------------------------------------- #
-# v8: topic lists. Cards there show NO stars, only an excerpt, the name and the date. EVERY such card is
-# clicked: the 'Complete Review' side panel then shows the stars, the headline (e.g. 'Delightful') and the
-# body (e.g. 'Best quality'). Those are written back into the card so the normal parser reads them.
-# Set panel_all_cards=true in fk_config.json to click cards that already show stars too (not needed).
-# --------------------------------------------------------------------------- #
-_PANEL_TAG_JS = r"""
-const decodeEnt=t=>{const d=document.createElement('textarea');d.innerHTML=t||'';return d.value;};
-const norm=t=>decodeEnt(t).replace(/\s+/g,' ').trim();
-const all=!!arguments[0], limit=arguments[1]||60; let nextId=arguments[2]||5000;
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-const VER=/^[\W_]*(certified buyer|verified purchase)/i, RATE=/^[1-5](\.0)?$/;
-const DATE_RE=/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4})/i;
-const SKIP=/^([\u2022\u00b7|]+|(read\s+)?more|helpful.*|,.*|[\W_]*(certified buyer|verified purchase).*|[\W_]*(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday).*)$/i;
-const verCount=n=>((n.innerText||'').match(/verified purchase|certified buyer/gi)||[]).length;
-const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));
-let panelRoot=null;
-if(hdr){panelRoot=hdr; for(let i=0;i<6&&panelRoot.parentElement;i++){panelRoot=panelRoot.parentElement; if(/(certified buyer|verified purchase)/i.test(panelRoot.innerText||''))break;}}
-const marks=[...document.querySelectorAll('span,div,p')].filter(e=>e.children.length===0&&shown(e)&&VER.test(norm(e.textContent)));
-const seen=new Set(), out=[];
-for(const m of marks){
-  if(out.length>=limit) break;
-  if(panelRoot&&panelRoot.contains(m)) continue;
-  let n=m, card=null;
-  for(let i=0;i<12&&n.parentElement;i++){n=n.parentElement; const c=verCount(n); if(c===1) card=n; else if(c>1) break;}
-  if(!card||seen.has(card)||card.hasAttribute('data-fk-panel-done')) continue;
-  seen.add(card);
-  const cl=[...card.querySelectorAll('span,div,p')].filter(e=>e.children.length===0);
-  const firstTxt=cl.map(e=>norm(e.textContent)).find(Boolean)||'';
-  if(!all && RATE.test(firstTxt)) continue;
-  const ex=cl.find(e=>{const t=norm(e.textContent); return t&&!SKIP.test(t)&&!RATE.test(t);});
-  if(!ex) continue;
-  const cut=cl.findIndex(e=>{const t=norm(e.textContent); return VER.test(t)||DATE_RE.test(t);});
-  const pre=(cut>0?cl.slice(0,cut):cl).filter(e=>e!==ex);
-  let reviewer='';
-  for(let i=pre.length-1;i>=0;i--){
-    const t=norm(pre[i].textContent);
-    if(!t||SKIP.test(t)||RATE.test(t)||/^\d+$/.test(t)||/^,/.test(t)) continue;
-    if(pre[i].parentElement===ex.parentElement && pre.length>1) continue;
-    reviewer=t.replace(/,.*$/,'').trim();
-    break;
-  }
-  const id=String(nextId++);
-  card.setAttribute('data-fk-card',id); card.setAttribute('data-fk-panel',id); ex.setAttribute('data-fk-ex',id);
-  const rawEx=norm(ex.textContent);
-  let pf=rawEx.replace(/^(\.\.\.|\u2026)\s*/,'').split(/\.\.\.|\u2026/)[0].trim();
-  if(pf.length<6) pf=rawEx.replace(/(\.\.\.|\u2026)\s*$/,'').trim();
-  out.push({id:id, prefix:pf.slice(0,30), reviewer:reviewer, key:norm(card.innerText).slice(0,160)});
-}
-return out;"""
-
-# Read the open 'Complete Review' panel: star count, headline, body.
-# Returns match:false while the panel still shows a different review (stale panel or wrong reviewer).
-_PANEL_FULL_JS = r"""
-const decodeEnt=t=>{const d=document.createElement('textarea');d.innerHTML=t||'';return d.value;};
-const norm=t=>decodeEnt(t).replace(/\s+/g,' ').trim();
-const sq=t=>norm(t).toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
-const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
-const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));
-if(!hdr) return {found:false};
-let root=hdr; for(let i=0;i<6&&root.parentElement;i++){root=root.parentElement; if(/(certified buyer|verified purchase)/i.test(root.innerText||''))break;}
-const leaves=[...root.querySelectorAll('*')].filter(e=>e.children.length===0&&norm(e.textContent)&&!/^(script|style)$/i.test(e.tagName));
-let texts=leaves.map(e=>norm(e.textContent)).filter(t=>!/^complete review$/i.test(t));
-const pq=sq(arguments[0]||'').slice(0,18);
-const expRev=sq(arguments[1]||'');
-if(pq.length<4 && expRev.length<3) return {found:true,match:false};
-if(pq.length>=4 && !sq(texts.join(' ')).includes(pq)) return {found:true,match:false};
-// stars: Flipkart draws them as five <canvas> elements (one per star). A filled star is coloured
-// (green / amber / red depending on the rating), an empty star is grey -> count the coloured canvases.
-// svg / img groups of five are kept as a fallback for other layouts.
-const colouredPx=(c)=>{try{const ctx=c.getContext('2d'); if(!ctx) return null;
-  const d=ctx.getImageData(0,0,c.width,c.height).data; let n=0,r=0,g=0,b=0;
-  for(let i=0;i<d.length;i+=4){ if(d[i+3]>128){n++;r+=d[i];g+=d[i+1];b+=d[i+2];} }
-  if(!n) return false; r/=n;g/=n;b/=n; return (Math.max(r,g,b)-Math.min(r,g,b))>40;}catch(_){return null;}};
-let stars=null, starsHow='';
-const cvs=[...root.querySelectorAll('canvas')].filter(shown).slice(0,5);
-if(cvs.length===5){
-  const flags=cvs.map(colouredPx);
-  if(flags.every(f=>f!==null)){ const n=flags.filter(Boolean).length; if(n>=1){stars=n; starsHow='canvas';} }
-}
-if(stars===null){
-  const green=c=>{const m=/rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c||''); if(!m) return false; const r=+m[1],g=+m[2],b=+m[3]; return Math.max(r,g,b)-Math.min(r,g,b)>40;};
-  const colorOf=el=>{const p=el.querySelector&&el.querySelector('path,polygon,circle'); const s=getComputedStyle(p||el);
-    return (s.fill&&s.fill!=='none')?s.fill:(s.color||s.backgroundColor);};
-  const groups=new Map();
-  [...root.querySelectorAll('svg,img')].filter(shown).forEach(el=>{const p=el.parentElement; if(!groups.has(p)) groups.set(p,[]); groups.get(p).push(el);});
-  for(const [p,g] of groups){ if(g.length===5){ const n=g.filter(el=>green(colorOf(el))).length; if(n>=1){stars=n; starsHow='svg/img';} break; } }
-}
-// split the text leaves: [rating] [headline] [body] [name] [, city] [vote counts] [Certified Buyer] [date]
-const isDate=t=>/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4})/i.test(t);
-const isVer=t=>/^[\W_]*(certified buyer|verified purchase)/i.test(t);
-const isNum=t=>/^\d{1,6}(\.0)?$/.test(t);
-let cut=texts.findIndex(t=>isVer(t)||isDate(t)); if(cut<0) cut=texts.length;
-let pre=texts.slice(0,cut);
-const num=(pre.length&&/^[1-5](\.0)?$/.test(pre[0]))?pre[0]:null;
-let head, name='', city='';
-const ci=pre.findIndex((t,i)=>i>0&&/^,/.test(t));          // the ", City" leaf
-if(ci>=1){ head=pre.slice(0,ci-1); name=pre[ci-1]; city=pre[ci].replace(/^,\s*/,''); }
-else { const x=pre.filter(t=>!isNum(t)); head=x.slice(0,-1); name=x.length?x[x.length-1]:''; }   // "Name, City" in one leaf
-if(expRev.length>=3){
-  const gotRev=sq(name);
-  const shortR=expRev.length<=gotRev.length?expRev:gotRev;
-  const longR=expRev.length<=gotRev.length?gotRev:expRev;
-  if(!gotRev || (shortR.length>=4 ? !longR.startsWith(shortR) : gotRev!==expRev)){
-    return {found:true,match:false};
-  }
-}
-if(stars===null && num) stars=parseInt(num);
-head=head.filter(t=>!isNum(t)&&!/^[•·|]+$/.test(t));  // drops the rating digit and any vote counts
-const title=head.length>=2?head[0]:'', body=head.length>=2?head.slice(1).join(' '):(head[0]||'');
-const out={found:true,match:true,stars:stars,starsHow:starsHow,title:title,body:body,name:name,city:city};
-if(stars===null) out.html=(root.outerHTML||'').replace(/\s+/g,' ').slice(0,1800);
-return out;"""
-
-# Write the panel's rating / headline / body back into the card, in the leaf order the parser expects.
-# Removes any secondary highlighted excerpt leaves so the tail is never duplicated.
-_PANEL_APPLY_JS = r"""
-const id=arguments[0], rating=arguments[1], title=arguments[2], body=arguments[3];
-const card=document.querySelector('[data-fk-card="'+id+'"]');
-const ex=card&&card.querySelector('[data-fk-ex="'+id+'"]'); if(!ex) return false;
-const mk=(t,hide)=>{const s=document.createElement('span'); s.textContent=t; s.setAttribute('data-fk-injected','1'); if(hide) s.style.display='none'; return s;};
-const p=ex.parentNode;
-if(rating) p.insertBefore(mk(String(rating),true),ex);
-if(title)  p.insertBefore(mk(title,false),ex);
-if(body)   p.insertBefore(mk(body,false),ex);
-[...p.querySelectorAll('span,div,p')].forEach(x=>{
-  if(x.children.length===0 && !x.hasAttribute('data-fk-injected') && x!==ex){
-    x.remove();
-  }
-});
-ex.remove();
-[...card.querySelectorAll('span,div,a')].forEach(x=>{if(x.children.length===0&&/^(read\s+)?more$/i.test((x.textContent||'').trim()))x.remove();});
-card.setAttribute('data-fk-panel-done','1'); return true;"""
-
-_PANEL_DONE_JS = ("const c=document.querySelector('[data-fk-card=\"'+arguments[0]+'\"]');"
-                  "if(c) c.setAttribute('data-fk-panel-done','1'); return true;")
 
 # Flipkart loads more reviews when the 'Hang on, loading content' sentinel scrolls into view.
 
@@ -545,6 +185,176 @@ _SORT_LABELS = {
 _SORT_GROUP = ["Most Helpful", "Latest", "Positive", "Negative"]
 
 
+# --------------------------------------------------------------------------- #
+# Review cards -> 'Complete Review' side panel.
+#
+# Topic lists (Sound Quality, Bass, ...) show only an excerpt, a shortened name and the date: NO stars and
+# not the headline.  Those cards are clicked one by one; the panel that opens on the right has the stars, the
+# headline, the full text, the full name and the city.  Rules that keep the data correct:
+#   * a card that already shows stars is NOT clicked (nothing is missing there);
+#   * the panel is only accepted when it belongs to the clicked card: its excerpt text AND at least two of
+#     name / city / date must agree.  A panel that does not match is discarded (the card then stays as it was),
+#     so a review can never be written onto another person's card;
+#   * the previous panel is closed (and checked closed) before the next card is clicked;
+#   * the FULL name from the panel is written back too, so the same review found in several lists is
+#     recognised as one review (topic lists show shortened names like 'SUJAN KUMA...').
+# --------------------------------------------------------------------------- #
+EXPAND_STATS = {"expanded": 0, "inline": 0, "photo_viewer": 0, "complete_review_panel": 0, "text_click": 0,
+                "not_expanded": 0}
+PANEL_STATS = {"read": 0, "failed": 0, "no_stars": 0, "from_cache": 0, "skipped_old": 0}
+_PANEL_LOCK = threading.Lock()
+_PANEL_CACHE = {}          # (name, city, date) -> panel data; shared by all browsers of this run
+
+_PANEL_OPEN_JS = r"""
+const norm=t=>(t||'').replace(/\s+/g,' ').trim();
+const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
+return [...document.querySelectorAll('span,div,p,h1,h2,h3')].some(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));"""
+
+_CLOSE_PANEL_JS = r"""
+const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
+const sels='[aria-label*="close" i],[aria-label*="back" i],[title*="close" i],button[class*="close" i]';
+const c=[...document.querySelectorAll(sels)].filter(shown)[0];
+if(c){c.click();return 'button';}
+const x=[...document.querySelectorAll('span,div,button')].find(e=>e.children.length===0&&shown(e)&&/^(×|✕|✖|x)$/i.test((e.textContent||'').trim()));
+if(x){x.click();return 'x';}
+return '';"""
+
+# Tag every star-less review card that has not been handled yet.
+# Returns [{id, core, name, city, date, combined}]
+_PANEL_TAG_JS = r"""
+const norm=t=>(t||'').replace(/\s+/g,' ').trim();
+const dec=t=>String(t||'').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+const all=!!arguments[0], limit=arguments[1]||60; let nextId=arguments[2]||5000;
+const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
+const VER=/^[\W_]*(certified buyer|verified purchase)/i, RATE=/^[1-5](\.0)?$/;
+const SEP=/^([•·|]+|(read\s+)?more|helpful.*)$/i;
+const DATEFULL=/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(?:\d+|an?)\s+(?:second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?,?\s+\d{1,2},?\s*\d{4}|[A-Za-z]{3,9}\.?,?\s+\d{4})[\W_]*$/i;
+const verCount=n=>((n.innerText||'').match(/verified purchase|certified buyer/gi)||[]).length;
+const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));
+let panelRoot=null;
+if(hdr){panelRoot=hdr; for(let i=0;i<6&&panelRoot.parentElement;i++){panelRoot=panelRoot.parentElement; if(/(certified buyer|verified purchase)/i.test(panelRoot.innerText||''))break;}}
+const marks=[...document.querySelectorAll('span,div,p')].filter(e=>e.children.length===0&&shown(e)&&VER.test(norm(e.textContent)));
+const seen=new Set(), out=[];
+for(const m of marks){
+  if(out.length>=limit) break;
+  if(panelRoot&&panelRoot.contains(m)) continue;
+  let n=m, card=null;
+  for(let i=0;i<12&&n.parentElement;i++){n=n.parentElement; const c=verCount(n); if(c===1) card=n; else if(c>1) break;}
+  if(!card||seen.has(card)||card.hasAttribute('data-fk-panel-done')) continue;
+  seen.add(card);
+  const cl=[...card.querySelectorAll('span,div,p')].filter(e=>e.children.length===0&&norm(e.textContent));
+  const texts=cl.map(e=>norm(e.textContent));
+  if(!all && texts.slice(0,3).some(t=>RATE.test(t))) continue;          // stars are already on the card: no click needed
+  let ci=texts.findIndex((t,i)=>i>0&&/^,\s*\S/.test(t)), ni=-1, name='', city='', combined=false;
+  if(ci>0){ ni=ci-1; name=texts[ni]; city=texts[ci].replace(/^,\s*/,''); }
+  else { const vi=texts.findIndex(t=>VER.test(t)); if(vi>0){ ni=vi-1; const t=texts[ni], k=t.lastIndexOf(',');
+           if(k>0){name=t.slice(0,k).trim(); city=t.slice(k+1).trim(); combined=true;} else name=t; } }
+  if(ni<=0) continue;                                                      // layout not understood: never guess
+  const exs=cl.slice(0,ni).filter((e,i)=>texts[i]&&!SEP.test(texts[i]));
+  if(!exs.length) continue;
+  const di=texts.findIndex(t=>DATEFULL.test(t));
+  const date=di>=0?DATEFULL.exec(texts[di])[1]:'';
+  const segs=exs.map(e=>dec(norm(e.textContent))).join(' ').split(/\.\.\.|…/).map(x=>x.trim()).filter(x=>x.length>=3);
+  segs.sort((a,b)=>b.length-a.length);
+  const core=(segs[0]||dec(norm(exs[0].textContent))).slice(0,60);
+  const id=String(nextId++);
+  card.setAttribute('data-fk-card',id);
+  exs.forEach(e=>e.setAttribute('data-fk-ex',id));
+  exs[0].setAttribute('data-fk-click',id);
+  cl[ni].setAttribute('data-fk-name',id);
+  if(ci>0) cl[ci].setAttribute('data-fk-city',id);
+  out.push({id:id, core:core, name:name, city:city, date:date, combined:combined});
+}
+return out;"""
+
+# Read the open 'Complete Review' panel and check that it belongs to the clicked card.
+# args: core, name, city, date (all from the card).  match:false = a different (or not yet updated) panel.
+_PANEL_FULL_JS = r"""
+const norm=t=>(t||'').replace(/\s+/g,' ').trim();
+const dec=t=>String(t||'').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+const al=t=>dec(norm(t)).toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
+const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));
+if(!hdr) return {found:false};
+let root=hdr; for(let i=0;i<6&&root.parentElement;i++){root=root.parentElement; if(/(certified buyer|verified purchase)/i.test(root.innerText||''))break;}
+const leaves=[...root.querySelectorAll('*')].filter(e=>e.children.length===0&&norm(e.textContent)&&!/^(script|style)$/i.test(e.tagName));
+const texts=leaves.map(e=>norm(e.textContent)).filter(t=>!/^complete review$/i.test(t));
+// ---- stars: five <canvas> elements; a filled star is coloured (green/amber/red), an empty one is grey
+const colouredPx=(c)=>{try{const ctx=c.getContext('2d'); if(!ctx) return null;
+  const d=ctx.getImageData(0,0,c.width,c.height).data; let n=0,r=0,g=0,b=0;
+  for(let i=0;i<d.length;i+=4){ if(d[i+3]>128){n++;r+=d[i];g+=d[i+1];b+=d[i+2];} }
+  if(!n) return false; r/=n;g/=n;b/=n; return (Math.max(r,g,b)-Math.min(r,g,b))>40;}catch(_){return null;}};
+let stars=null, starsHow='';
+const cvs=[...root.querySelectorAll('canvas')].filter(shown).slice(0,5);
+if(cvs.length===5){
+  const flags=cvs.map(colouredPx);
+  if(flags.every(f=>f!==null)){ const n=flags.filter(Boolean).length; if(n>=1){stars=n; starsHow='canvas';} }
+}
+if(stars===null){
+  const colorful=c=>{const m=/rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c||''); if(!m) return false; const r=+m[1],g=+m[2],b=+m[3]; return Math.max(r,g,b)-Math.min(r,g,b)>40;};
+  const colorOf=el=>{const p=el.querySelector&&el.querySelector('path,polygon,circle'); const s=getComputedStyle(p||el);
+    return (s.fill&&s.fill!=='none')?s.fill:(s.color||s.backgroundColor);};
+  const groups=new Map();
+  [...root.querySelectorAll('svg,img')].filter(shown).forEach(el=>{const p=el.parentElement; if(!groups.has(p)) groups.set(p,[]); groups.get(p).push(el);});
+  for(const [p,g] of groups){ if(g.length===5){ const n=g.filter(el=>colorful(colorOf(el))).length; if(n>=1){stars=n; starsHow='svg/img';} break; } }
+}
+// ---- text: [rating] [headline] [body] [name] [, city] [vote counts] [Certified Buyer] [date]
+const DATEFULL=/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(?:\d+|an?)\s+(?:second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?,?\s+\d{1,2},?\s*\d{4}|[A-Za-z]{3,9}\.?,?\s+\d{4})[\W_]*$/i;
+const isVer=t=>/^[\W_]*(certified buyer|verified purchase)/i.test(t);
+const isNum=t=>/^\d{1,6}(\.0)?$/.test(t);
+let cut=texts.findIndex(t=>isVer(t)||DATEFULL.test(t)); if(cut<0) cut=texts.length;
+const pre=texts.slice(0,cut);
+const num=(pre.length&&/^[1-5](\.0)?$/.test(pre[0]))?pre[0]:null;
+let head, name='', city='';
+const ci=pre.findIndex((t,i)=>i>0&&/^,/.test(t));
+if(ci>=1){ head=pre.slice(0,ci-1); name=pre[ci-1]; city=pre[ci].replace(/^,\s*/,''); }
+else { const x=pre.filter(t=>!isNum(t)); head=x.slice(0,-1); name=x.length?x[x.length-1]:'';
+       const k=name.lastIndexOf(','); if(k>0){city=name.slice(k+1).trim(); name=name.slice(0,k).trim();} }
+if(stars===null && num) stars=parseInt(num);
+head=head.filter(t=>!isNum(t)&&!/^[•·|]+$/.test(t));
+const title=head.length>=2?head[0]:'', body=head.length>=2?head.slice(1).join(' '):(head[0]||'');
+const dl=texts.find(t=>DATEFULL.test(t)); const pDate=dl?DATEFULL.exec(dl)[1]:'';
+// ---- is this panel really the clicked card's review?
+const A=arguments, core=al(A[0]||'').slice(0,30);
+const nm=al(String(A[1]||'').replace(/(\.\.\.|…)\s*$/,'')), ct=al(A[2]||''), dt=al(A[3]||'');
+const pn=al(name), pc=al(city), pd=al(pDate);
+const excerptOk=!!core && al(head.join(' ')).includes(core);
+const nameOk=!!nm && !!pn && (pn.startsWith(nm)||nm.startsWith(pn));
+const cityOk=!!ct && !!pc && (pc===ct||pc.startsWith(ct)||ct.startsWith(pc));
+const dateOk=!!dt && !!pd && pd===dt;
+const agree=(nameOk?1:0)+(cityOk?1:0)+(dateOk?1:0);
+if(!(excerptOk && agree>=2)) return {found:true,match:false};
+const out={found:true,match:true,stars:stars,starsHow:starsHow,title:title,body:body,name:name,city:city,date:pDate};
+if(stars===null) out.html=(root.outerHTML||'').replace(/\s+/g,' ').slice(0,1800);
+return out;"""
+
+# Write the panel's rating / headline / body / full name / city back into the card.
+_PANEL_APPLY_JS = r"""
+const id=arguments[0], rating=arguments[1], title=arguments[2], body=arguments[3], name=arguments[4], city=arguments[5], combined=!!arguments[6];
+const card=document.querySelector('[data-fk-card="'+id+'"]'); if(!card) return false;
+const exs=[...card.querySelectorAll('[data-fk-ex="'+id+'"]')]; if(!exs.length) return false;
+const mk=(t,hide)=>{const s=document.createElement('span'); s.textContent=t; s.setAttribute('data-fk-injected','1'); if(hide) s.style.display='none'; return s;};
+const first=exs[0], p=first.parentNode;
+if(rating) p.insertBefore(mk(String(rating),true),first);
+if(title)  p.insertBefore(mk(title,false),first);
+if(body)   p.insertBefore(mk(body,false),first);
+exs.forEach(e=>e.remove());
+const nm=card.querySelector('[data-fk-name="'+id+'"]');
+if(nm&&name) nm.textContent=(combined&&city)?(name+', '+city):name;
+const ct=card.querySelector('[data-fk-city="'+id+'"]');
+if(ct&&city) ct.textContent=', '+city;
+card.setAttribute('data-fk-panel-done','1'); return true;"""
+
+_PANEL_DONE_JS = ("const c=document.querySelector('[data-fk-card=\"'+arguments[0]+'\"]');"
+                  "if(c) c.setAttribute('data-fk-panel-done','1'); return true;")
+
+
+def _alnum(text):
+    """Letters and digits only, lower case (matches the JavaScript comparison)."""
+    t = str(text or "").replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'")
+    return re.sub(r"[\W_]+", "", t.lower())
+
+
 class LivePage:
     """Selenium-backed implementation of the page interface used by fk_collect."""
 
@@ -553,14 +363,7 @@ class LivePage:
         self.selectors = selectors or {}
         self.reviews_url = ""          # the reviews page this browser opened (used by reload_reviews)
         self._snapped = set()          # failure snapshots already taken (one per tag per browser)
-        self.product_url = ""
-        self.last_page_navigation = {}
-        self.owns_driver = False
-        self._deep_ok = True
-        self._viewer_snap = False
-        self._last_trace = []
-        self._panel_cache = {}         # v8: (card text) -> panel data already read
-        self._full_cache, self._next_card_id, self._deep_failures = {}, 1, 0
+        self._next_card_id = 1
 
     # -- basic state -------------------------------------------------------
     @property
@@ -622,105 +425,32 @@ class LivePage:
             return 0
         if n:
             time.sleep(0.6)
-        # v8: topic lists - click EVERY star-less card and read its 'Complete Review' panel
+        # topic lists: click every star-less review card and read its 'Complete Review' panel
         if self.settings.get("panel_enrich_cards", True):
             try:
                 n += self._enrich_from_panel()
             except WebDriverException as exc:
+                if "invalid session" in str(exc).lower():
+                    raise
                 log.debug("panel enrichment interrupted: %s", str(exc)[:100])
-        if self.settings.get("expand_truncated_reviews", True) and getattr(self, "_deep_ok", True):
-            try:
-                n += self._expand_truncated()
-            except WebDriverException as exc:
-                log.debug("deep expansion interrupted: %s", str(exc)[:100])
         return n
 
-    # -- v8: Complete Review panel for every topic-list card ---------------
-    def _enrich_from_panel(self):
-        """Click every (star-less) review card, read its 'Complete Review' panel and write the rating,
-        headline and body back into the page so the normal parser sees the complete record.
-        Works through ALL untouched cards (batches of panel_max_per_round) until none are left or the
-        time budget (panel_round_seconds) is used up; one failing card never skips the cards after it."""
-        limit = int(self.settings.get("panel_max_per_round", 60))
-        budget_end = time.time() + float(self.settings.get("panel_round_seconds", 240))
-        done = 0
-        for _batch in range(50):
-            if time.time() > budget_end:
-                break
-            cards = self._js(_PANEL_TAG_JS, bool(self.settings.get("panel_all_cards", False)),
-                             limit, self._next_card_id) or []
-            if not cards:
-                break
-            self._next_card_id += len(cards) + 1
-            for c in cards:
-                rid, prefix, reviewer, key = c["id"], c["prefix"], c.get("reviewer", ""), c["key"]
-                data = self._panel_cache.get(key)
-                if data is None:
-                    if time.time() > budget_end:
-                        break                                   # untouched cards are picked up next round
-                    try:
-                        data = self._panel_open_and_read(rid, prefix, reviewer)
-                    except WebDriverException as exc:
-                        log.debug("panel card %s interrupted: %s", rid, str(exc)[:100])
-                        data = None
-                    if data:
-                        self._panel_cache[key] = data
-                try:
-                    if data:
-                        self._js(_PANEL_APPLY_JS, rid, data.get("stars"), data.get("title", ""), data.get("body", ""))
-                        with _EXPAND_LOCK:
-                            PANEL_STATS["read"] += 1
-                            if data.get("stars") is None:
-                                PANEL_STATS["no_stars"] += 1
-                        done += 1
-                    else:
-                        with _EXPAND_LOCK:
-                            PANEL_STATS["failed"] += 1
-                        log.info("review card %s: Complete Review panel could not be read after 2 tries (excerpt %r)",
-                                 rid, prefix)
-                        self._snapshot_once("panel_not_read")
-                    self._js(_PANEL_DONE_JS, rid)               # never pick the same card twice
-                except WebDriverException as exc:
-                    log.debug("panel card %s write-back failed: %s", rid, str(exc)[:100])
-        return done
-
-    def _panel_open_and_read(self, rid, prefix, reviewer=""):
-        wait = max(float(self.settings.get("expand_wait_seconds", 3)), 4.0)
-        url_before = self.url
-        for attempt in range(2):
-            if not self._click_css('[data-fk-ex="%s"]' % rid):
-                if attempt == 0:
-                    log.debug("review card %s: click failed, will retry", rid)
-                continue
-            end, data = time.time() + wait, None
-            while time.time() < end:
-                r = self._js(_PANEL_FULL_JS, prefix, reviewer) or {}
-                if r.get("found") and r.get("match"):
-                    data = r
-                    break
-                time.sleep(0.3)
-            if data and data.get("stars") is None:              # stars are canvases: wait until they are painted
-                end2 = time.time() + 2.0
-                while time.time() < end2:
-                    time.sleep(0.3)
-                    r2 = self._js(_PANEL_FULL_JS, prefix, reviewer) or {}
-                    if r2.get("found") and r2.get("match") and r2.get("stars") is not None:
-                        data = r2
-                        break
-            self._close_overlay(rid, prefix, url_before)
-            if data and (data.get("body") or data.get("title")):
-                if data.get("stars") is None and not _PANEL_LOGGED["debug"]:
-                    _PANEL_LOGGED["debug"] = True
-                    log.info("panel star rating not found. Panel HTML (send this to fix the star reader): %s",
-                             data.get("html"))
-                return data
-            if attempt == 0:
-                log.debug("review card %s: panel did not match (excerpt %r), will retry", rid, prefix)
-        return None
-
-    # -- deep expansion of cut-off reviews ---------------------------------
+    # -- Complete Review panel ---------------------------------------------
     def _js(self, script, *args):
         return self.driver.execute_script(script, *args)
+
+    def _before_window(self, date_text):
+        """True when the card's date is certainly BEFORE the requested start date (such reviews are dropped
+        from the report anyway, so they are not worth a click)."""
+        start = self.settings.get("start_date")
+        if not start or not self.settings.get("panel_skip_out_of_range", True) or not date_text:
+            return False
+        try:
+            from fk_parsing import parse_iso_date, parse_review_date
+            latest = parse_review_date(date_text)["latest"]
+            return latest is not None and latest < parse_iso_date(start)
+        except Exception:
+            return False
 
     def _press_escape(self):
         try:
@@ -730,50 +460,42 @@ class LivePage:
         except WebDriverException:
             pass
 
-    def _overlay_state(self, rid, prefix):
+    def _panel_is_open(self):
         try:
-            return self._js(_OVERLAY_OPEN_JS, rid, prefix) or ""
+            return bool(self._js(_PANEL_OPEN_JS))
         except WebDriverException:
-            return ""
+            return False
 
-    def _close_overlay(self, rid, prefix, url_before):
-        """Close a photo viewer / 'Complete Review' panel: Esc, then a close/back button, then the backdrop."""
-        for step in range(3):
-            if not self._overlay_state(rid, prefix):
+    def _close_panel(self, url_before):
+        """Close the panel and make sure it is really gone before the next card is clicked."""
+        for step in range(4):
+            if not self._panel_is_open():
                 break
             if step == 0:
                 self._press_escape()
             else:
                 try:
-                    self._js(_CLOSE_OVERLAY_JS)
+                    self._js(_CLOSE_PANEL_JS)
                 except WebDriverException:
                     pass
             time.sleep(0.5)
-        if self.url != url_before:                       # the viewer was a page of its own: go back to the list
+        if self.url != url_before:                       # the panel was a page of its own: go back to the list
             try:
                 self.driver.back()
                 time.sleep(1.5)
             except WebDriverException:
                 pass
-        return not self._overlay_state(rid, prefix)
+        return not self._panel_is_open()
 
-    def _click_css(self, css, dx=None, dy=None):
-        """Click like a person does: scroll to the element, move the mouse onto it and click.
-        With dx/dy the mouse lands that many pixels from the element's centre (the exact spot of the words
-        'Read more'). Falls back to a script click if the real click cannot reach it."""
+    def _click_css(self, css):
+        """Scroll to the element, move the mouse onto it and click (script click as fallback)."""
         try:
             from selenium.webdriver.common.action_chains import ActionChains
-            if dx is None:
-                self.driver.execute_script(
-                    "const e=document.querySelector(arguments[0]); if(e) e.scrollIntoView({block:'center'});", css)
-                time.sleep(0.2)
+            self.driver.execute_script(
+                "const e=document.querySelector(arguments[0]); if(e) e.scrollIntoView({block:'center'});", css)
+            time.sleep(0.2)
             el = self.driver.find_element(By.CSS_SELECTOR, css)
-            chain = ActionChains(self.driver)
-            if dx is None:
-                chain.move_to_element(el)
-            else:
-                chain.move_to_element_with_offset(el, int(dx), int(dy or 0))
-            chain.pause(0.1).click().perform()
+            ActionChains(self.driver).move_to_element(el).pause(0.1).click().perform()
             return True
         except WebDriverException:
             try:
@@ -782,183 +504,110 @@ class LivePage:
             except WebDriverException:
                 return False
 
-    def _debug_viewer(self, rid, prefix):
-        """The viewer is open but 'Read more' did not expand it: log the viewer's HTML and save a screenshot once."""
-        try:
-            log.info("review %s: viewer open but 'Read more' did not expand it. Viewer HTML: %s",
-                     rid, self._js(_OVERLAY_DEBUG_JS, prefix))
-        except WebDriverException:
-            pass
-        if self.diag_dir and not getattr(self, "_viewer_snap", False):
-            self._viewer_snap = True
-            try:
-                self.snapshot("viewer_read_more_failed")
-            except Exception:
-                pass
-
-    def _read_overlay_full(self, rid, prefix, title, vis):
-        """Photo viewer is open: wait for its 'Read more', click it where the words are (real mouse click, then the
-        full mouse-event sequence, then a plain element click) and wait for the longer text after each try."""
-        def now():
-            return ((self._js(_OVERLAY_READ_JS, rid, prefix, title, False) or {}).get("text", "")) or ""
-        wait = float(self.settings.get("expand_wait_seconds", 3))
-        found_any = False
-        first = now()                                    # the viewer may already show the whole text (no 'Read more')
-        if self._full_text_ok(first, prefix, vis):
-            return first
-        for attempt in range(3):
-            info, end = {}, time.time() + (max(wait, 3.0) if attempt == 0 else 1.0)
-            while time.time() < end:                     # the link can appear a moment after the viewer opens
-                info = self._js(_FIND_READMORE_JS, rid, prefix) or {}
-                if info.get("found"):
-                    break
-                time.sleep(0.25)
-            if not info.get("found"):
-                break                                    # no 'Read more': the viewer already shows the whole text
-            found_any = True
-            if attempt == 0:
-                self._click_css('[data-fk-readmore="1"]', info.get("dx", 0), info.get("dy", 0))
-            elif attempt == 1:
-                self._js(_DISPATCH_CLICK_JS, info.get("dx", 0), info.get("dy", 0))
-            else:
-                self._js(_OVERLAY_READ_JS, rid, prefix, title, True)
-            end = time.time() + 2.0
-            while time.time() < end:
-                text = now()
-                if self._full_text_ok(text, prefix, vis):
-                    return text
-                time.sleep(0.25)
-        text = now()
-        if found_any and not self._full_text_ok(text, prefix, vis):
-            self._debug_viewer(rid, prefix)
-        return text
-
-    def _full_text_ok(self, full, prefix, vis):
-        full = (full or "").strip()
-        sq = lambda t: re.sub(r"\s+", "", t or "").lower()   # line breaks/spacing differ between list and viewer
-        return (bool(full) and len(full) > vis + 3 and sq(full).startswith(sq(prefix)[:20])
-                and not re.search(r"(\.\.\.|\u2026)\s*$", full))
-
-    def _expand_truncated(self):
-        """Open every cut-off review another way and write its complete text back into the page."""
-        limit = int(self.settings.get("expand_max_per_round", 40))
-        cards = self._js(_TRUNC_SCAN_JS, limit, self._next_card_id) or []
-        if not cards:
-            return 0
-        self._next_card_id += len(cards) + 1
-        budget_end = time.time() + float(self.settings.get("expand_round_seconds", 90))
-        done = 0
-        for c in cards:
-            rid, prefix, vis = c["id"], c["prefix"], c["vis"]
-            if len(prefix) < 12:
-                self._js(_MARK_DONE_JS, rid)
-                continue
-            key = (prefix, vis)
-            if key in self._full_cache:                      # same review seen before: reuse its full text
-                self._js(_APPLY_JS, rid, self._full_cache[key])
-                done += 1
-                continue
-            if time.time() > budget_end or not getattr(self, "_deep_ok", True):
-                break
-            before = self.review_count()
-            full, how = "", ""
-            try:
-                full, how = self._expand_one(c)
-            except WebDriverException as exc:
-                log.debug("expanding review %s failed: %s", rid, str(exc)[:100])
-            if full:
-                self._full_cache[key] = full
-                if self._js(_APPLY_JS, rid, full):
-                    done += 1
-                    with _EXPAND_LOCK:
-                        EXPAND_STATS["expanded"] += 1
-                        EXPAND_STATS[how] = EXPAND_STATS.get(how, 0) + 1
-            else:
-                self._js(_MARK_DONE_JS, rid)                 # keep the visible (partial) text, do not retry forever
-                with _EXPAND_LOCK:
-                    EXPAND_STATS["not_expanded"] += 1
-                log.info("review %s could not be expanded (%s); keeping the visible text",
-                         rid, "; ".join(getattr(self, "_last_trace", [])) or "no step ran")
-                self._snapshot_once("review_not_expanded")
-            # safety: opening a viewer must never cost us the list we already loaded
-            after = self.review_count()
-            if after + 2 < before:
-                self._deep_failures += 1
-                log.warning("review list shrank from %d to %d after expanding a review (%d time(s))",
-                            before, after, self._deep_failures)
-                if self._deep_failures >= 2:
-                    self._deep_ok = False
-                    log.warning("deep expansion switched off for this page to protect the collected list")
-                    break
-        return done
-
-    def _expand_one(self, c):
-        rid, prefix, vis, kind, title = c["id"], c["prefix"], c["vis"], c["kind"], c.get("title", "")
-        wait = float(self.settings.get("expand_wait_seconds", 3))
+    def _panel_open_and_read(self, c):
+        """Click one card, read its panel, close it. Returns the panel data, or None when no panel that
+        provably belongs to this card could be read (nothing is guessed)."""
+        wait = max(float(self.settings.get("expand_wait_seconds", 3)), 4.0)
         url_before = self.url
-
-        def poll(fn, timeout):
-            end = time.time() + timeout
-            while time.time() < end:
-                val = fn()
-                if val:
-                    return val
-                time.sleep(0.25)
-            return None
-
-        trace = self._last_trace = []
-        # 1) the inline 'more' link (script click, then a real mouse click)
-        if kind == "more" and self._js(_INLINE_CLICK_JS, rid):
-            for attempt in range(2):
-                time.sleep(0.6)
-                st = self._js(_BODY_STATE_JS, rid)
-                if st and self._full_text_ok(st["text"], prefix, vis) and not st["more"]:
-                    return st["text"], "inline"
-                if attempt == 0:
-                    self._click_css('[data-fk-more="%s"]' % rid)
-            trace.append("'more' link did nothing")
-        # 2) the review's photo -> photo viewer with the text and a 'Read more' link. Only real review photos are
-        #    clicked (never the star / thumbs / verified icons) and every candidate is tried in turn.
-        n_media = int(self._js(_TAG_MEDIA_JS, rid) or 0)
-        trace.append("photos found: %d" % n_media)
-        for i in range(n_media):
-            if not self._click_css('[data-fk-media="%s-%d"]' % (rid, i)):
-                trace.append("photo %d not clickable" % (i + 1))
+        for _attempt in range(2):
+            self._close_panel(url_before)                # never click while an earlier panel is still open
+            if not self._click_css('[data-fk-click="%s"]' % c["id"]):
                 continue
-            if poll(lambda: self._overlay_state(rid, prefix), wait):
-                full = self._read_overlay_full(rid, prefix, title, vis)
-                self._close_overlay(rid, prefix, url_before)
-                if self._full_text_ok(full, prefix, vis):
-                    return full, "photo_viewer"
-                trace.append("photo viewer opened but text stayed short")
-            else:
-                self._close_overlay(rid, prefix, url_before)
-                trace.append("photo %d opened no viewer" % (i + 1))
-        # v8: a review WITH stars (Overall lists) is not opened by clicking its text - that shows nothing there.
-        # Its text stays partial here and fk_collect completes it from the same review in a topic list.
-        if c.get("rated") and not self.settings.get("panel_click_rated", False):
-            trace.append("rated card: 'more' and photo gave no full text; it is completed from a topic list")
-            return "", ""
-        # 3) topic-list card or plain text: click the text -> 'Complete Review' panel
-        if self._click_css('[data-fk-body="%s"]' % rid):
-            state = poll(lambda: self._overlay_state(rid, prefix), wait)
-            if state == "panel":
-                res = self._js(_PANEL_READ_JS, prefix) or {}
-                full = res.get("text", "")
-                self._close_overlay(rid, prefix, url_before)
-                if self._full_text_ok(full, prefix, vis):
-                    return full, "complete_review_panel"
-                trace.append("review panel text stayed short")
-            elif state == "viewer":
-                full = self._read_overlay_full(rid, prefix, title, vis)
-                self._close_overlay(rid, prefix, url_before)
-                if self._full_text_ok(full, prefix, vis):
-                    return full, "text_click"
-                trace.append("text-click viewer text stayed short")
-            else:
-                self._close_overlay(rid, prefix, url_before)
-                trace.append("clicking the text opened nothing")
-        return "", ""
+            end, data = time.time() + wait, None
+            while time.time() < end:
+                r = self._js(_PANEL_FULL_JS, c["core"], c["name"], c["city"], c["date"]) or {}
+                if r.get("found") and r.get("match"):
+                    data = r
+                    break
+                time.sleep(0.3)
+            if data and data.get("stars") is None:        # the star canvases can be painted a moment later
+                end2 = time.time() + 2.0
+                while time.time() < end2:
+                    time.sleep(0.3)
+                    r2 = self._js(_PANEL_FULL_JS, c["core"], c["name"], c["city"], c["date"]) or {}
+                    if r2.get("found") and r2.get("match") and r2.get("stars") is not None:
+                        data = r2
+                        break
+            self._close_panel(url_before)
+            if data and (data.get("body") or data.get("title")):
+                if data.get("stars") is None and not getattr(LivePage, "_star_debug_logged", False):
+                    LivePage._star_debug_logged = True
+                    log.info("panel star rating not found. Panel HTML (send this to fix the star reader): %s",
+                             data.get("html"))
+                return data
+        return None
+
+    def _cache_lookup(self, c):
+        """The same review seen in another list: reuse its panel data, but only when the excerpt really
+        belongs to that review."""
+        key = (_alnum(c["name"]), _alnum(c["city"]), _alnum(c["date"]))
+        with _PANEL_LOCK:
+            data = _PANEL_CACHE.get(key)
+        if not data:
+            return None
+        core = _alnum(c["core"])[:30]
+        if core and core in _alnum(f"{data.get('title', '')} {data.get('body', '')}"):
+            return data
+        return None
+
+    def _enrich_from_panel(self):
+        """Handle EVERY star-less review card that is on the page and not handled yet (in batches of
+        panel_max_per_round, within panel_round_seconds). One failing card never skips the cards after it."""
+        limit = int(self.settings.get("panel_max_per_round", 60))
+        budget_end = time.time() + float(self.settings.get("panel_round_seconds", 240))
+        done = 0
+        for _batch in range(60):
+            if time.time() > budget_end:
+                break
+            cards = self._js(_PANEL_TAG_JS, bool(self.settings.get("panel_all_cards", False)),
+                             limit, self._next_card_id) or []
+            if not cards:
+                break
+            self._next_card_id += len(cards) + 1
+            for c in cards:
+                rid = c["id"]
+                try:
+                    if self._before_window(c["date"]):
+                        with _PANEL_LOCK:
+                            PANEL_STATS["skipped_old"] += 1
+                        self._js(_PANEL_DONE_JS, rid)
+                        continue
+                    data = self._cache_lookup(c)
+                    cached = data is not None
+                    if data is None:
+                        if time.time() > budget_end:
+                            break                          # the rest is picked up by the next call
+                        data = self._panel_open_and_read(c)
+                        if data:
+                            key = (_alnum(c["name"]), _alnum(c["city"]), _alnum(c["date"]))
+                            with _PANEL_LOCK:
+                                _PANEL_CACHE[key] = data
+                    if data:
+                        self._js(_PANEL_APPLY_JS, rid, data.get("stars"), data.get("title", ""),
+                                 data.get("body", ""), data.get("name", ""), data.get("city", ""),
+                                 bool(c.get("combined")))
+                        with _PANEL_LOCK:
+                            PANEL_STATS["read"] += 1
+                            PANEL_STATS["from_cache"] += 1 if cached else 0
+                            if data.get("stars") is None:
+                                PANEL_STATS["no_stars"] += 1
+                        done += 1
+                    else:
+                        with _PANEL_LOCK:
+                            PANEL_STATS["failed"] += 1
+                        log.info("review card %s: no matching Complete Review panel (%r, %r, %r) - left unchanged",
+                                 rid, c["core"][:30], c["name"], c["date"])
+                        self._snapshot_once("panel_not_read")
+                    self._js(_PANEL_DONE_JS, rid)           # never handle the same card twice
+                except WebDriverException as exc:
+                    if "invalid session" in str(exc).lower():
+                        raise
+                    log.debug("panel card %s interrupted: %s", rid, str(exc)[:100])
+                    try:
+                        self._js(_PANEL_DONE_JS, rid)
+                    except WebDriverException:
+                        pass
+        return done
 
     def scroll_down(self):
         try:
