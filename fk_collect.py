@@ -381,8 +381,44 @@ def _section_label(origins):
     for topic, sort in sorted(origins, key=lambda o: (o[0] != "Overall", o[0], ALL_SORTS.index(o[1]))):
         by_topic.setdefault(topic, []).append(SORT_LABELS.get(sort, sort))
     return " | ".join(f"{t}: {', '.join(v)}" for t, v in by_topic.items())
+  
+# ---- PASTE THIS FUNCTION into fk_collect.py, directly above `def _merge_sections` ----------------------
+def _dedupe_rated(rated, sec, stats):
+    """Merge rated records that are the same review shown in several lists.
 
+    Topic cards that were opened through their 'Complete Review' panel carry stars, so they arrive here as
+    'rated' records and used to bypass every duplicate check (their Variant is 'N/A' and their text is cut or
+    extended differently, so the exact-match key never matched). Same reviewer + same city + same star rating
+    + one text contained in the other = same review. The record with a real Variant (the Overall card) wins."""
+    def same(a, b):
+        if a.get("Ratings") != b.get("Ratings"):
+            return False
+        if not (_names_match(a, b) and _cities_match(a, b)):
+            return False
+        short, long_ = sorted((_text_of(a), _text_of(b)), key=len)
+        return len(short) >= 10 and short in long_
 
+    def has_variant(r):
+        return str(r.get("Variant") or "N/A") not in ("N/A", "")
+
+    kept = []
+    for r in rated:
+        host = next((h for h in kept if same(r, h)), None)
+        if host is None:
+            kept.append(r)
+            continue
+        win, lose = (r, host) if (has_variant(r) and not has_variant(host)) else (host, r)
+        sec[id(win)] = sec.get(id(win), set()) | sec.get(id(lose), set())
+        _adopt_full_text(win, lose)                       # a cut-off winner is completed from the other copy
+        for k in ("Variant", "Location", "Verified Purchase"):
+            if str(win.get(k) or "N/A") in ("N/A", "") and str(lose.get(k) or "N/A") not in ("N/A", ""):
+                win[k] = lose[k]
+        kept[kept.index(host)] = win
+        stats["rated_duplicates_merged"] = stats.get("rated_duplicates_merged", 0) + 1
+    return kept
+
+# ---- THEN, inside _merge_sections, add ONE line right after the `sec = {...}` line: --------------------
+#          rated = _dedupe_rated(rated, sec, stats)
 def _merge_sections(by_key, origins):
     """Collapse everything collected into one list of unique reviews.
 
@@ -399,6 +435,7 @@ def _merge_sections(by_key, origins):
     unrated = [r for r in by_key.values() if not _is_rated(r)]
     stats["topic_cards"] = len(unrated)
     sec = {id(r): set(origins.get(k, ())) for k, r in by_key.items()}
+    rated = _dedupe_rated(rated, sec, stats)
 
     leftovers = []
     for u in unrated:
