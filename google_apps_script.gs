@@ -18,6 +18,9 @@
  *      (email + product) to the file. See driveAction_ at the end of this file.
  *      After pasting this version: run authorizeDrive once from the editor (accept the Drive permission),
  *      then Deploy > Manage deployments > Edit > New version.
+ *   6. APPEND: the form question "Append" (checkbox "Yes") is passed to GitHub as the APPEND input.
+ *      Ticked = load the stored report from Drive, add the new block, save it back. Not ticked = fresh report,
+ *      no Drive read or write.
  *
  * Script Properties
  *   SPREADSHEET_ID, RESPONSE_SHEET_NAME, SHEETS_CALLBACK_SECRET
@@ -37,7 +40,7 @@ const SUCCESS_STATUSES = ["Succeeded", "Email Sent", "Completed", "Partial"];
 
 // ---------------------------------------------------------------------------------------------- entry points
 function onFormSubmit(e) {
-  console.log("Script version: 2026-11-27-drive");   // if this line is missing from the log, an OLD copy of the script is running
+  console.log("Script version: 2026-11-27-drive-append");   // if this line is missing from the log, an OLD copy of the script is running
   const lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
@@ -266,7 +269,8 @@ function inputsFromRow_(headers, values, cols, tz) {
 
   if (!requestId || !validProductUrl_(productUrl) || !recipient || !startDate || !endDate) return null;
   return buildWorkflowInputs_({requestId: requestId, productUrl: productUrl, duration: Number(dm[1]),
-    durationUnit: unit, recipientEmail: recipient, startDate: startDate, endDate: endDate});
+    durationUnit: unit, recipientEmail: recipient, startDate: startDate, endDate: endDate,
+    append: appendFlag_(byTitle("Append"))});
 }
 
 function queueSetting_(name) {
@@ -290,7 +294,8 @@ function buildWorkflowInputs_(fields) {
     DURATION_UNIT: String(fields.durationUnit),
     RECIPIENT_EMAIL: String(fields.recipientEmail),
     START_DATE: String(fields.startDate),
-    END_DATE: String(fields.endDate)
+    END_DATE: String(fields.endDate),
+    APPEND: String(fields.append || "false")
   };
 }
 
@@ -355,6 +360,12 @@ function rowValueByTitle_(headers, values, title) {
 // The respondent email is collected automatically by Google Forms ("Email address").
 function recipientFromForm_(values) {
   return pickValue_(values, "Email Address");
+}
+
+// Form checkbox "Append": "Yes" = true. Empty, missing or anything else = false (the safe default).
+function appendFlag_(v) {
+  const t = String(v || "").toLowerCase().replace(/[^a-z]/g, "");
+  return (t === "yes" || t === "true" || t === "on" || t === "append") ? "true" : "false";
 }
 
 function validProductUrl_(value) {
@@ -557,25 +568,37 @@ function driveAction_(p) {
 
     if (p.action === "drive_save") {
       const folder = emailFolder_(root, email);
-      let name = String(p.file_name || "report.xlsx").replace(/[\\/*?:"<>|]/g, "").slice(0, 120) || "report.xlsx";
       const old = index[key];
-      const replaceId = String(p.replace_file_id || "");
-      // a different product with the same short name must not overwrite another report
-      const clash = Object.keys(index).some(k => k !== key && index[k].folder_id === folder.getId() && index[k].file_name === name);
-      if (clash) name = name.replace(/\.xlsx$/i, "") + " (" + key.slice(0, 6) + ").xlsx";
-      const blob = Utilities.newBlob(Utilities.base64Decode(String(p.data || "")), XLSX_MIME, name);
-      const created = folder.createFile(blob);
+      const blob0 = Utilities.base64Decode(String(p.data || ""));
+      let name = String(p.file_name || "report.xlsx").replace(/[\\/*?:"<>|]/g, "").slice(0, 120) || "report.xlsx";
+      let fileId = null;
+
+      // UPDATE: the content of the stored file is replaced IN PLACE - same file, same link, same folder.
+      // Nothing is moved to the trash or deleted, and the file's earlier versions stay in Drive's version history.
+      if (old && old.file_id) {
+        try {
+          if (!DriveApp.getFileById(old.file_id).isTrashed()) {
+            const resp = UrlFetchApp.fetch("https://www.googleapis.com/upload/drive/v3/files/" + old.file_id + "?uploadType=media", {
+              method: "patch", contentType: XLSX_MIME, payload: blob0,
+              headers: {Authorization: "Bearer " + ScriptApp.getOAuthToken()}, muteHttpExceptions: true});
+            if (resp.getResponseCode() === 200) { fileId = old.file_id; name = old.file_name; }
+          }
+        } catch (_) {}
+      }
+      // FIRST REPORT (or the stored file is gone): create it. A different product with the same short name
+      // must not overwrite another report.
+      if (!fileId) {
+        const clash = Object.keys(index).some(k => k !== key && index[k].folder_id === folder.getId() && index[k].file_name === name);
+        if (clash) name = name.replace(/\.xlsx$/i, "") + " (" + key.slice(0, 6) + ").xlsx";
+        fileId = folder.createFile(Utilities.newBlob(blob0, XLSX_MIME, name)).getId();
+      }
       const now = new Date().toISOString();
       const ids = (old && old.request_ids || []).concat([String(p.request_id || "")]);
       const rec = {email: email, product_url: String(p.product_url || ""), product_name: String(p.product_name || ""),
-        file_id: created.getId(), file_name: name, folder_id: folder.getId(),
+        file_id: fileId, file_name: name, folder_id: folder.getId(),
         created_at: old ? old.created_at : now, updated_at: now, updates: ids.length, request_ids: ids};
       index[key] = rec;
       indexFile.setContent(JSON.stringify(index, null, 1));
-      // the superseded copy goes to the Drive trash (recoverable for 30 days) only after the new one is stored
-      if (replaceId && replaceId !== created.getId() && old && old.file_id === replaceId) {
-        try { DriveApp.getFileById(replaceId).setTrashed(true); } catch (_) {}
-      }
       return json_({ok: true, record: rec});
     }
     return json_({ok: false, error: "unknown action"});
