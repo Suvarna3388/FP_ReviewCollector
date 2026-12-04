@@ -102,6 +102,7 @@ def collect_reviews(page, selectors, settings, base_url=None, window=None, today
 
     def ingest(source="scroll"):
         d = parse_reviews_detailed(page.html(), selectors, today)
+        _apply_panel_records(page, d["reviews"])      # fill rating / short / long review from the panel data
         info["detected"] = max(info["detected"], d["detected"])
         info["invalid"] = max(info["invalid"], d["invalid"])
         if d["tier"] != "none":
@@ -305,6 +306,15 @@ def _review_key(r):
     ) + (desc[:80],)
 
 
+def _keep_fuller(old, new):
+    """Two copies of ONE review share a key (it only looks at the first 80 characters). If the kept copy is cut
+    off and the other one continues it, take the longer text instead of throwing it away."""
+    a, b = _flat(old.get("Review Description")), _flat(new.get("Review Description"))
+    if _is_cut(old.get("Review Description"), old.get("Truncated")) and len(b) > len(a) and b.startswith(a):
+        old["Review Description"] = new["Review Description"]
+        old["Truncated"] = new.get("Truncated", False)
+
+
 # ---- merging reviews that appear in several topic / sort lists ------------------------------------
 def _flat(text):
     """Lower-case letters/digits only. Topic cards sometimes lose their spaces and end in '...'."""
@@ -373,6 +383,45 @@ def _adopt_full_text(host, topic):
     host["Truncated"] = False
     host["Full Text Source"] = "Topic list (Complete Review panel)"
     return True
+
+def _blank(v):
+    return str(v if v is not None else "").strip() in ("", "N/A")
+
+
+def _panel_match(r, p):
+    if _same_review(r, p):
+        return True
+    return (_names_match(r, p) and _cities_match(r, p)
+            and len(_flat(p.get("prefix"))) >= 8
+            and _text_of(r).startswith(_flat(p["prefix"])[:18]))
+
+def _apply_panel_records(page, reviews):
+    """Fill rating / short / long review from the 'Complete Review' panel data kept in Python."""
+    getter = getattr(page, "panel_records", None)
+    records = getter() if callable(getter) else []
+    if not records:
+        return 0
+    n = 0
+    for r in reviews:
+        p = next((x for x in records if _panel_match(r, x)), None)
+        if p is None:
+            continue
+        was_rated = _is_rated(r)
+        if not was_rated and isinstance(p.get("Ratings"), int):
+            r["Ratings"] = p["Ratings"]
+        new, cur = p.get("Review Description"), r.get("Review Description")
+        if not was_rated:                       # star-less topic card: it only holds an excerpt
+            r["Short Review"], r["Review Description"] = p["Short Review"], new
+            r["Truncated"] = p["Truncated"]
+        else:                                   # rated card: only fill gaps / complete a cut text
+            if not _blank(p["Short Review"]) and _blank(r.get("Short Review")):
+                r["Short Review"] = p["Short Review"]
+            if not _blank(new) and (_blank(cur) or _is_cut(cur, r.get("Truncated"))
+                                    or len(_flat(new)) > len(_flat(cur))):
+                r["Review Description"], r["Truncated"] = new, p["Truncated"]
+        n += 1
+    return n
+
 
 
 def _section_label(origins):
@@ -521,6 +570,8 @@ def collect_all_sections(page, selectors, settings, base_url=None, window=None, 
             if key not in by_key:
                 by_key[key] = review
                 new += 1
+            else:
+                _keep_fuller(by_key[key], review)
             origins.setdefault(key, set()).add((topic, sort_order))
         return new
 
@@ -638,7 +689,7 @@ def collect_all_sections(page, selectors, settings, base_url=None, window=None, 
                     base_url, window, today, sort_check=False,
                     stop_at_start=(sort_order == "MOST_RECENT"), deadline=section_deadline())
                 for rv in section_reviews:                       # earlier attempts are preserved, no duplicates
-                    got.setdefault(_review_key(rv), rv)
+                    _keep_fuller(got.setdefault(_review_key(rv), rv), rv)
                 row.update(status="collected", scanned=max(row["scanned"], section_info.get("scanned", 0)),
                            kept=len(got), stop_reason=section_info.get("stop_reason", ""),
                            recoveries=section_info.get("recoveries", 0))
@@ -928,3 +979,7 @@ def scrape_product(page, name, url, settings, selectors, today=None):
         except Exception:
             pass
         return res, data
+    
+import fk_match_fix  # noqa
+import fk_date_fix   # noqa
+import fk_cut_fix    # noqa

@@ -34,6 +34,10 @@ def make_driver(headless=False, profile_dir=None, block_images=False):
     opts.add_argument("--disable-notifications")
     opts.add_argument("--disable-blink-features=AutomationControlled")
     opts.add_argument("--lang=en-IN")
+    opts.add_argument("--disable-backgrounding-occluded-windows")
+    opts.add_argument("--disable-renderer-backgrounding")
+    opts.add_argument("--disable-background-timer-throttling")
+    opts.add_argument("--disable-features=CalculateNativeWinOcclusion")
     if block_images:                       # reviews are text: skipping images/fonts makes every load faster
         opts.add_experimental_option("prefs", {"profile.managed_default_content_settings.images": 2})
     # Selenium >= 4.6 downloads the matching chromedriver automatically (Selenium Manager).
@@ -437,6 +441,12 @@ if(stars===null){
   [...root.querySelectorAll('svg,img')].filter(shown).forEach(el=>{const p=el.parentElement; if(!groups.has(p)) groups.set(p,[]); groups.get(p).push(el);});
   for(const [p,g] of groups){ if(g.length===5){ const n=g.filter(el=>green(colorOf(el))).length; if(n>=1){stars=n; starsHow='svg/img';} break; } }
 }
+if(stars===null){
+  for(const el of root.querySelectorAll('[aria-label],[title],img[alt]')){
+    const m=/(\d(?:\.\d)?)\s*(?:out of 5|stars?)/i.exec(el.getAttribute('aria-label')||el.getAttribute('title')||el.getAttribute('alt')||'');
+    if(m){stars=Math.round(parseFloat(m[1])); starsHow='aria';break;}
+  }
+}
 // split the text leaves: [rating] [headline] [body] [name] [, city] [vote counts] [Certified Buyer] [date]
 const isDate=t=>/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4})/i.test(t);
 const isVer=t=>/^[\W_]*(certified buyer|verified purchase)/i.test(t);
@@ -554,6 +564,7 @@ class LivePage:
         self._panel_cache = {}         # v8: (card text) -> panel data already read
         self._panel_fails = {}         # (card text) -> how many times reading its panel failed
         self._full_cache, self._next_card_id, self._deep_failures = {}, 1, 0
+        self._panel_records = {}      # card text -> data read from the Complete Review panel
 
     # -- basic state -------------------------------------------------------
     @property
@@ -569,6 +580,9 @@ class LivePage:
             return self.driver.title
         except WebDriverException:
             return ""
+    
+    def panel_records(self):
+        return list(self._panel_records.values())
 
     def text(self):
         return page_text(self.driver)
@@ -663,6 +677,16 @@ class LivePage:
                         body = data.get("body", "")
                         if data.get("cut") and not re.search(r"(\.\.\.|…)\s*$", body):
                             body += "…"                         # still cut after 'more': mark it so it is counted / completed elsewhere
+                        # keep the panel data in Python too: fk_collect uses it even if the page copy is lost
+                        self._panel_records[key] = {
+                            "User Name": data.get("name") or rname,
+                            "Location": data.get("city", ""),
+                            "Ratings": data.get("stars"),
+                            "Short Review": data.get("title") or "N/A",
+                            "Review Description": body or "N/A",
+                            "Truncated": bool(data.get("cut")),
+                            "prefix": prefix,
+                        }
                         self._js(_PANEL_APPLY_JS, rid, data.get("stars"), data.get("title", ""), body)
                         with _EXPAND_LOCK:
                             PANEL_STATS["read"] += 1
@@ -1382,3 +1406,4 @@ def collect_keyword_feedback(driver, review_url, selectors, settings, wait):
     except Exception as exc:
         log.warning("Keyword feedback skipped: %s", exc)
     return results
+import fk_panel_fix

@@ -254,6 +254,7 @@ _VERIFIED = re.compile(r"^\s*(verified purchase|certified buyer.*)\s*$", re.I)
 _MORE = re.compile(r"^\s*(more|read more|less|show less)\s*$", re.I)
 _CITY = re.compile(r"^\s*,\s*(.+)$")
 _SEPARATOR = re.compile(r"^[•·|]+$")
+_COUNT_LEAF = re.compile(r"^\s*\d{1,6}\s*$")
 _SKIP_TAGS = {"script", "style", "noscript", "svg", "path"}
 NA = "N/A"
 
@@ -316,6 +317,13 @@ def _record(user, rating, short, desc, date_raw, variant="", location="", helpfu
         "Verified Purchase": ("Yes" if verified else "No") if verified is not None else NA,
         "Truncated": bool(truncated),
     }
+
+
+def _is_furniture(r):
+    """Vote counts (thumbs up / down) read as a reviewer name or a review: not a review at all."""
+    name, short, desc = (str(r.get(k) or "") for k in ("User Name", "Short Review", "Review Description"))
+    return bool(_COUNT_LEAF.match(name)
+                or (name == NA and _COUNT_LEAF.match(short) and (desc == NA or _COUNT_LEAF.match(desc))))
 
 
 def is_valid_review(r):
@@ -517,7 +525,7 @@ def _tier3(soup, today=None):
             # a ", City" leaf is not card content on its own; without this the climb stops at the
             # name+city row and the review text (a sibling further up) is left out of the block
             others = [t for t in leaves if not _TOPIC_DATE_LEAF.match(t) and not _ONLY_VERIFIED.match(t)
-                      and not _SEPARATOR.match(t) and not _CITY.match(t)]
+                      and not _SEPARATOR.match(t) and not _CITY.match(t) and not _COUNT_LEAF.match(t)]
             if n_dates == 1 and len(others) >= 2:
                 if id(node) not in seen:
                     seen.add(id(node))
@@ -543,6 +551,7 @@ def parse_reviews_detailed(html, selectors, today=None):
     for tier, fn in (("tier1", lambda: _tier1(soup, selectors, today)), ("tier2", lambda: _tier2(soup, today)),
                      ("tier3_topic", lambda: _tier3(soup, today))):
         recs, detected = fn()
+        recs = [r for r in recs if not _is_furniture(r)]      # dropped first: must not change which tier is used
         if _healthy(recs):
             if tier == "tier2":
                 # v7 safety net: in a mixed list (some cards with stars, some topic cards without) tier2 only
@@ -551,7 +560,8 @@ def parse_reviews_detailed(html, selectors, today=None):
                 if d3 > detected:
                     have = {(r["User Name"], r["Date"]) for r in recs}
                     recs = recs + [r for r in r3
-                                   if r.get("Ratings") == NA and (r["User Name"], r["Date"]) not in have]
+                                   if r.get("Ratings") == NA and (r["User Name"], r["Date"]) not in have
+                                   and not _is_furniture(r)]
                     detected = max(detected, d3)
             good = [r for r in recs if is_valid_review(r)]
             return {"reviews": good, "detected": detected, "invalid": len(recs) - len(good), "tier": tier}

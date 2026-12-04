@@ -8,10 +8,12 @@ Layout is computed from the data (no hard-coded row numbers that break when rows
 from product_resolver import short_product_name
 import logging
 import os
+import time
 import re
 import zipfile
 from collections import Counter
 from datetime import date, datetime
+from html import unescape
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -60,6 +62,31 @@ def safe_filename(name):
     s = s[:80].rstrip(" .")
 
     return (s or "product") + ".xlsx"
+
+def _save_atomic(wb, path, tries=5, wait=2.0):
+    """Save the workbook without ever losing it.
+    Writes <path>.tmp, then renames it over <path>. If Windows refuses (file open in Excel or a
+    preview pane), it retries a few times, then falls back to a time-stamped copy next to it."""
+    tmp = path + ".tmp"
+    try:
+        wb.save(tmp)
+    except PermissionError:                       # a stale .tmp is open/locked: use a fresh name
+        tmp = f"{path}.{time.strftime('%H%M%S')}.tmp"
+        wb.save(tmp)
+    for attempt in range(tries):
+        try:
+            os.replace(tmp, path)
+            return path
+        except PermissionError:
+            if attempt < tries - 1:
+                log.warning("'%s' is locked (open in Excel?); retrying in %ss", os.path.basename(path), wait)
+                time.sleep(wait)
+    root, ext = os.path.splitext(path)
+    alt = f"{root}_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+    os.replace(tmp, alt)
+    log.error("Could not overwrite '%s' (still open?). Report saved as '%s' instead.",
+              os.path.basename(path), os.path.basename(alt))
+    return alt
 
 
 
@@ -273,8 +300,13 @@ def _row_for(rv, run_date, scraped_at=None):
     rating = rv.get("Ratings", "N/A")
     if not isinstance(rating, int) and rv.get("Inferred Sentiment"):
         rating = f"N/A (topic text: {rv['Inferred Sentiment']})"   # no stars shown in topic lists
-    return [rv.get("User Name", "N/A"), rating, rv.get("Short Review", "N/A"),
-            rv.get("Review Description", "N/A"), rv.get("Date", "N/A"),
+    short, desc = rv.get("Short Review", "N/A"), rv.get("Review Description", "N/A")
+    # panel never read: the only text is the list excerpt, which is review body, not a headline
+    if not isinstance(rv.get("Ratings"), int) and desc in (None, "", "N/A"):
+        short, desc = "N/A", short
+    short, desc = (unescape(v) if isinstance(v, str) else v for v in (short, desc))
+    return [rv.get("User Name", "N/A"), rating, short,
+            desc, rv.get("Date", "N/A"),
             rv.get("Reason", "Unclassified"), rv.get("Consolidated Reason", "Unclassified"),
             run_date, rv.get("Variant", "N/A"), rv.get("Location", "N/A"),
             rv.get("Helpful Votes", "N/A"), rv.get("Verified Purchase", "N/A"),
@@ -638,7 +670,8 @@ def update_workbook(path, product, run_date, star_counts, overall, keywords, neg
         del wb["Positive Negative Values"]
     order = ["Star Ratings", POSITIVE_SHEET, NEGATIVE_SHEET, "Time"]
     wb._sheets.sort(key=lambda s: order.index(s.title) if s.title in order else len(order))
-    tmp = path + ".tmp"
-    wb.save(tmp)
-    os.replace(tmp, path)
+    # tmp = path + ".tmp"
+    # wb.save(tmp)
+    # os.replace(tmp, path)
+    _save_atomic(wb, path)
     return problems, stats["neg_added"]

@@ -32,7 +32,7 @@
     "start_date": "",
     "end_date": "",
     "date_stop_streak": 10,
-    "include_uncertain_dates": true,
+    "include_uncertain_dates": false,
     "login_required": false,
     "login_url": "https://www.flipkart.com/account/login",
     "login_verify_url": "https://www.flipkart.com/account/?rd=0&link=home_account",
@@ -71,15 +71,17 @@
     "list_recoveries": 2,
     "parallel_workers": 4,
     "block_images": false,
-    "expand_truncated_reviews": true,
+    "expand_truncated_reviews": false,
     "expand_max_per_round": 40,
     "expand_round_seconds": 90,
     "expand_wait_seconds": 5,
     "panel_enrich_cards": true,
+    "complete_cut_reviews": true,
+    "photo_full_text": true,
     "panel_all_cards": false,
     "panel_click_rated": false,
     "panel_max_per_round": 60,
-    "panel_round_seconds": 240
+    "panel_round_seconds": 900
   },
   "selectors": {
     "review_block": [
