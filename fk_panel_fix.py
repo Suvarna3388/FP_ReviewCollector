@@ -56,7 +56,7 @@ _TAG_JS = _COMMON + r"""
 const limit=arguments[0]||60, all=!!arguments[1];
 window.__fkSeq=window.__fkSeq||1;
 const VER=/^[\W_]*(certified buyer|verified purchase)/i, RATE=/^[1-5](\.0)?$/;
-const SKIP=/^([\u2022\u00b7|]+|(read\s+)?more|helpful.*|,.*|[\W_]*(certified buyer|verified purchase).*|[\W_]*(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday).*)$/i;
+const SKIP=/^([\u2022\u00b7|]+|(read\s+)?more|helpful.*|,.*|[\W_]*(certified buyer|verified purchase).*|[\W_]*(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday)[\W_]*)$/i;
 const verCount=n=>((n.innerText||'').match(/verified purchase|certified buyer/gi)||[]).length;
 const hdr=panelHeader(); let panelRoot=null;
 if(hdr){panelRoot=hdr;for(let i=0;i<8&&panelRoot.parentElement;i++){panelRoot=panelRoot.parentElement;if(VERRE.test(panelRoot.innerText||''))break;}}
@@ -214,7 +214,7 @@ if(stars===null){
     if(m){stars=Math.round(parseFloat(m[1]));how='aria';break;}
   }
 }
-const isDate=t=>/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4}|[A-Za-z]{3,9}\.?,?\s*\d{4})/i.test(t);
+const isDate=t=>/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4}|[A-Za-z]{3,9}\.?,?\s*\d{4})[\W_]*$/i.test(t);
 const isVer=t=>/^[\W_]*(certified buyer|verified purchase)/i.test(t);
 const isNum=t=>/^\d{1,6}(\.0)?$/.test(t);
 let cut=texts.findIndex(t=>isVer(t)||isDate(t)); if(cut<0) cut=texts.length;
@@ -225,13 +225,15 @@ const ci=pre.findIndex((t,i)=>i>0&&/^,/.test(t));
 if(ci>=1){head=pre.slice(0,ci-1);nm=pre[ci-1];city=pre[ci].replace(/^,\s*/,'');}
 else{const x=pre.filter(t=>!isNum(t));head=x.slice(0,-1);nm=x.length?x[x.length-1]:'';}
 if(stars===null&&num) stars=parseInt(num);
-head=head.filter(t=>!isNum(t)&&!/^[•·|]+$/.test(t));
+const varLine=head.find(t=>/^review for\b/i.test(t));
+const variant=varLine?varLine.replace(/^review for\b:?\s*/i,'').trim():'';
+head=head.filter(t=>!isNum(t)&&!/^[•·|]+$/.test(t)&&!/^review for\b/i.test(t));
 const title=head.length>=2?head[0]:'', body=head.length>=2?head.slice(1).join(' '):(head[0]||'');
 document.querySelectorAll('[data-fk-pmore]').forEach(e=>e.removeAttribute('data-fk-pmore'));
 const moreEl=[...root.querySelectorAll('span,div,a,button')].find(e=>e.children.length===0&&MORE.test(norm(e.textContent))&&shown(e));
 if(moreEl) moreEl.setAttribute('data-fk-pmore','1');
 const isCut=!!moreEl||/(\.\.\.|…)\s*$/.test(body);
-return {found:true,match:true,stars:stars,starsHow:how,title:wf(title),body:wf(body),name:wf(nm),city:wf(city),cut:isCut,moreFound:!!moreEl};"""
+return {found:true,match:true,stars:stars,starsHow:how,title:wf(title),body:wf(body),name:wf(nm),city:wf(city),cut:isCut,moreFound:!!moreEl,variant:wf(variant)};"""
 
 # The live page is NEVER edited: Flipkart re-uses the same card element for another review when the list changes,
 # so text written into it used to show up under the next person's name. The panel data is only remembered on
@@ -329,7 +331,8 @@ def _photo_full_text(self):
                 url_before = self.url
                 if not self._click_css('[data-fk-media="%s-%d"]' % (rid, i)):
                     continue
-                end_at = time.time() + max(float(self.settings.get("expand_wait_seconds", 3)), 4.0)
+                end_at = time.time() + max(float(self.settings.get("photo_wait_seconds", 12)), 4.0)
+                time.sleep(float(self.settings.get("photo_settle_seconds", 2)))   # let the viewer finish opening
                 clicked_more = False
                 while time.time() < end_at and not full:
                     time.sleep(0.4)
@@ -338,6 +341,11 @@ def _photo_full_text(self):
                         info = self._js(fk_browser._FIND_READMORE_JS.replace("data-fk-card", "data-fk-phc"), rid, vis[:30]) or {}
                         if info.get("found"):
                             clicked_more = self._click_css('[data-fk-readmore="1"]', info.get("dx", 0), info.get("dy", 0))
+                if full:                            # keep the photo open, then read it AGAIN before closing
+                    time.sleep(float(self.settings.get("photo_view_seconds", 4)))
+                    again = self._js(_PHOTO_READ_JS, rid, vis, name) or ""
+                    if len(again) > len(full):
+                        full = again
                 self._pf_close_viewer(url_before)
                 if full and self._js(_PHOTO_READ_JS, rid, vis, name):      # viewer did not close: reload the list
                     log.warning("photo viewer stayed open; reloading the reviews page")
@@ -465,6 +473,13 @@ def _pf_open_read(self, c):
                     data = r3
                     data["expanded_in_panel"] = True
                     break
+        if data:                                    # keep the panel open, then read it AGAIN before closing
+            time.sleep(float(self.settings.get("panel_view_seconds", 4)))
+            last = self._js(_READ_JS, rid, prefix, name) or {}
+            if (last.get("found") and last.get("match") and len(last.get("body", "")) >= len(data.get("body", ""))):
+                if last.get("stars") is None:
+                    last["stars"] = data.get("stars")
+                data = dict(data, **last)
         if not data and "panel_open_unreadable" not in self._snapped:
             self._snapshot_once("panel_open_unreadable")           # taken WITH the panel open: send me this one
             log.info("panel unreadable for excerpt %r; attempt %d", prefix, attempt + 1)

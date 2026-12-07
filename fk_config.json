@@ -81,7 +81,18 @@
     "panel_all_cards": false,
     "panel_click_rated": false,
     "panel_max_per_round": 60,
-    "panel_round_seconds": 900
+    "panel_round_seconds": 1800,
+    "panel_wait_seconds": 12,
+    "panel_view_seconds": 4,
+    "photo_wait_seconds": 12,
+    "photo_settle_seconds": 2,
+    "photo_view_seconds": 4,
+    "photo_round_seconds": 900,
+    "fix_na_fields": true,
+    "na_fix_seconds": 900,
+    "na_fix_max_lists": 10,
+    "na_fix_retries": 1,
+    "na_fix_variant": false
   },
   "selectors": {
     "review_block": [

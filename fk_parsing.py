@@ -322,7 +322,8 @@ def _record(user, rating, short, desc, date_raw, variant="", location="", helpfu
 def _is_furniture(r):
     """Vote counts (thumbs up / down) read as a reviewer name or a review: not a review at all."""
     name, short, desc = (str(r.get(k) or "") for k in ("User Name", "Short Review", "Review Description"))
-    return bool(_COUNT_LEAF.match(name)
+    # every Flipkart review has a reviewer: no name AND no text is a stray piece of a card
+    return bool((name == NA and desc == NA) or _COUNT_LEAF.match(name)
                 or (name == NA and _COUNT_LEAF.match(short) and (desc == NA or _COUNT_LEAF.match(desc))))
 
 

@@ -391,9 +391,18 @@ def _blank(v):
 def _panel_match(r, p):
     if _same_review(r, p):
         return True
-    return (_names_match(r, p) and _cities_match(r, p)
-            and len(_flat(p.get("prefix"))) >= 8
-            and _text_of(r).startswith(_flat(p["prefix"])[:18]))
+    if not (_names_match(r, p) and _cities_match(r, p)):
+        return False
+    pre, txt = _flat(p.get("prefix"))[:18], _text_of(r)
+    if len(pre) >= 8:
+        return txt.startswith(pre)
+    # Very short reviews ("Nice 👍", "Superb 🏅"): the emoji is lost or broken in the card excerpt, so little
+    # text is left to compare. Same name + same non-empty city + the same first word is accepted; a generic
+    # name ('Flipkart Customer') additionally needs a city so two different people are not merged.
+    if len(pre) < 3 or not txt.startswith(pre):
+        return False
+    generic = _flat(r.get("User Name")) in GENERIC_NAMES
+    return bool(not generic or (_flat(r.get("Location")) and _flat(p.get("Location"))))
 
 def _apply_panel_records(page, reviews):
     """Fill rating / short / long review from the 'Complete Review' panel data kept in Python."""
@@ -403,7 +412,10 @@ def _apply_panel_records(page, reviews):
         return 0
     n = 0
     for r in reviews:
-        p = next((x for x in records if _panel_match(r, x)), None)
+        hits = [x for x in records if _panel_match(r, x)]
+        if len({(h.get("Ratings"), h.get("Short Review"), h.get("Review Description")) for h in hits}) > 1:
+            hits = [h for h in hits if _same_review(r, h)]         # ambiguous: only an exact text match may decide
+        p = hits[0] if hits else None
         if p is None:
             continue
         was_rated = _is_rated(r)
@@ -916,6 +928,12 @@ def scrape_product(page, name, url, settings, selectors, today=None):
         filled = info.get("topic_merge", {}).get("full_text_from_topic", 0)
         res["notes"].append(f"cut-off reviews completed from topic lists: {filled}; "
                             f"still cut off (no working 'more'/photo and not in any topic list): {still_cut}")
+        nf = info.get("na_fix")
+        if nf and nf.get("records_with_na"):
+            res["notes"].append(
+                f"N/A re-check: {nf['records_with_na']} review(s) had N/A {nf.get('na_before')}; "
+                f"re-read from Flipkart: {nf.get('records_read', 0)}; filled: {nf.get('filled') or 'nothing'}; "
+                f"N/A left (empty on Flipkart or review would not open): {nf.get('na_after')}")
         try:
             from fk_browser import EXPAND_STATS, PANEL_STATS
             if EXPAND_STATS.get("expanded") or EXPAND_STATS.get("not_expanded"):
@@ -983,3 +1001,4 @@ def scrape_product(page, name, url, settings, selectors, today=None):
 import fk_match_fix  # noqa
 import fk_date_fix   # noqa
 import fk_cut_fix    # noqa
+import fk_na_fix    # noqa

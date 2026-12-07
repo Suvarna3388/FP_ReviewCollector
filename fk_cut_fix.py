@@ -189,8 +189,8 @@ def complete_cut_reviews(page, settings, reviews, info):
             if lst not in plan:
                 plan.append(lst)
     plan.sort(key=lambda l: -sum(1 for r in pending if l in _lists_of(r)))
-    plan = plan[:int(settings.get("cut_fix_max_lists", 8))]
-    own = time.time() + float(settings.get("cut_fix_seconds", 600))
+    plan = plan[:int(settings.get("cut_fix_max_lists", 12))]
+    own = time.time() + float(settings.get("cut_fix_seconds", 1200))
     deadline = min(settings.get("deadline_epoch") or own, own)
     log.info("cut-fix: %d review(s) still cut off (%d seen in topic lists); %d candidate list(s)",
              len(suspects), len(pending), len(plan))

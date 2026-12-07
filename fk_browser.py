@@ -363,7 +363,7 @@ const norm=t=>(t||'').replace(/\s+/g,' ').trim();
 const all=!!arguments[0], limit=arguments[1]||60; let nextId=arguments[2]||5000;
 const shown=e=>!!(e.offsetWidth||e.offsetHeight||e.getClientRects().length);
 const VER=/^[\W_]*(certified buyer|verified purchase)/i, RATE=/^[1-5](\.0)?$/;
-const SKIP=/^([\u2022\u00b7|]+|(read\s+)?more|helpful.*|,.*|[\W_]*(certified buyer|verified purchase).*|[\W_]*(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday).*)$/i;
+const SKIP=/^([\u2022\u00b7|]+|(read\s+)?more|helpful.*|,.*|[\W_]*(certified buyer|verified purchase).*|[\W_]*(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday)[\W_]*)$/i;
 const verCount=n=>((n.innerText||'').match(/verified purchase|certified buyer/gi)||[]).length;
 const hdr=[...document.querySelectorAll('span,div,p,h1,h2,h3')].find(e=>e.children.length===0&&/^complete review$/i.test(norm(e.textContent))&&shown(e));
 let panelRoot=null;
@@ -448,7 +448,7 @@ if(stars===null){
   }
 }
 // split the text leaves: [rating] [headline] [body] [name] [, city] [vote counts] [Certified Buyer] [date]
-const isDate=t=>/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4})/i.test(t);
+const isDate=t=>/^[\W_]*(?:(?:certified buyer|verified purchase)[\W_]*)?(just now|(\d+|an?)\s+(second|minute|hour|day|week|month|year)s?\s+ago|today|yesterday|[A-Za-z]{3,9}\.?\s+\d{1,2},?\s*\d{4})[\W_]*$/i.test(t);
 const isVer=t=>/^[\W_]*(certified buyer|verified purchase)/i.test(t);
 const isNum=t=>/^\d{1,6}(\.0)?$/.test(t);
 let cut=texts.findIndex(t=>isVer(t)||isDate(t)); if(cut<0) cut=texts.length;
